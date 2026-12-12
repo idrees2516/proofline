@@ -24,10 +24,12 @@ Designed for three practical workflows:
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import json
 import numbers
 import os
 import pathlib
+import re
 import subprocess
 import time
 from typing import Any, Callable, Sequence
@@ -266,6 +268,23 @@ def _intersect_intervals(a_ivs: list[tuple[float, float]], b_ivs: list[tuple[flo
     return out
 
 
+_DTOD_NAME = re.compile(r"\b(?:dtod|d2d|device\s*(?:->|to)\s*device)\b", re.IGNORECASE)
+
+
+def _step_windows(events: list[Any]) -> list[tuple[float, float]]:
+    """Keep adjacent iterations distinct for averaging. Merge only to clip events."""
+    windows = []
+    for ev in events:
+        if (not isinstance(ev, dict) or ev.get("ph") != "X"
+                or str(ev.get("cat", "")).lower() not in ("user_annotation", "cpu_op")
+                or not str(ev.get("name", "")).startswith("ProfilerStep")):
+            continue
+        start, dur = float(ev.get("ts", 0)), float(ev.get("dur", 0))
+        if dur > 0:
+            windows.append((start, start + dur))
+    return windows
+
+
 def attribute_from_profiler_trace(
     trace_json_path: str | os.PathLike[str],
     model: nn.Module | None = None,
@@ -286,8 +305,16 @@ def attribute_from_profiler_trace(
     else:
         raise ValueError(f"Unsupported Chrome trace JSON root type {type(raw).__name__}")
 
+    steps_raw = _step_windows(events)
+    merged_steps = _merge_intervals(steps_raw)
+    step_ends = [end for _, end in merged_steps]
+    steps = max(1, int(n_steps_in_trace) if n_steps_in_trace is not None else len(steps_raw))
+    has_step_markers = bool(merged_steps)
     gpu_intervals: list[tuple[float, float]] = []
-    cpu_step_intervals: list[tuple[float, float]] = []
+    copy_intervals: list[tuple[float, float]] = []
+    other_intervals: list[tuple[float, float]] = []
+    copy_count = 0
+    copy_bytes: int | None = 0
     kernel_totals: dict[str, dict[str, float]] = {}
 
     for ev in events:
@@ -302,28 +329,45 @@ def attribute_from_profiler_trace(
         is_gpu_kernel = cat in ("kernel", "gpu_memcpy", "gpu_memset", "cuda_kernel") or (
             "stream" in str(ev.get("tid", "")).lower() and cat not in ("cpu_op", "user_annotation", "python_function")
         )
-        if is_gpu_kernel:
-            gpu_intervals.append((ts, ts + dur))
-            rec = kernel_totals.setdefault(name, {"count": 0.0, "total_us": 0.0})
-            rec["count"] += 1.0
-            rec["total_us"] += dur
-        elif cat in ("user_annotation", "cpu_op") and name.startswith("ProfilerStep"):
-            cpu_step_intervals.append((ts, ts + dur))
+        if not is_gpu_kernel:
+            continue
+        spans = [(ts, ts + dur)]
+        if has_step_markers:
+            # CPU annotations and GPU streams can arrive in any order.
+            spans = []
+            index = bisect_right(step_ends, ts)
+            while index < len(merged_steps) and merged_steps[index][0] < ts + dur:
+                left, right = merged_steps[index]
+                spans.append((max(left, ts), min(right, ts + dur)))
+                index += 1
+            if not spans:
+                continue
+        gpu_intervals.extend(spans)
+        rec = kernel_totals.setdefault(name, {"count": 0.0, "total_us": 0.0})
+        rec["count"] += 1.0
+        rec["total_us"] += sum(e - s for s, e in spans)
+        if cat == "gpu_memcpy" and _DTOD_NAME.search(name):
+            copy_intervals.extend(spans)
+            copy_count += 1
+            args = ev.get("args")
+            size = args.get("bytes") if isinstance(args, dict) else None
+            # A partial time window gives no basis for prorating bytes.
+            if spans != [(ts, ts + dur)] or type(size) is not int or size < 0:
+                copy_bytes = None
+            elif copy_bytes is not None:
+                copy_bytes += size
+        else:
+            other_intervals.extend(spans)
 
-    merged_gpu = _merge_intervals(gpu_intervals)
-    merged_steps = _merge_intervals(cpu_step_intervals)
-    has_step_markers = len(merged_steps) > 0
-
+    gpu_busy_tot, wall_tot = _merge_intervals_us(gpu_intervals)
     if has_step_markers:
-        steps = max(1, int(n_steps_in_trace) if n_steps_in_trace is not None else len(merged_steps))
-        # Sum actual step durations (never spanning inter-step idle gaps!) and intersect GPU work with step union
-        step_union_wall_us = sum(e - s for s, e in merged_steps)
-        clipped_gpu = _intersect_intervals(merged_gpu, merged_steps)
-        gpu_busy_tot = sum(e - s for s, e in clipped_gpu) if clipped_gpu else sum(e - s for s, e in merged_gpu)
-        wall_tot = max(step_union_wall_us, gpu_busy_tot)
-    else:
-        steps = max(1, int(n_steps_in_trace) if n_steps_in_trace is not None else 1)
-        gpu_busy_tot, wall_tot = _merge_intervals_us(gpu_intervals)
+        wall_tot = sum(e - s for s, e in merged_steps)
+    # DtoD time is a subset of busy time, never a fifth additive bucket.
+    copies = _merge_intervals(copy_intervals)
+    copy_us = sum(e - s for s, e in copies)
+    overlap_us = 0.0
+    if copies:
+        overlap_us = sum(e - s for s, e in _intersect_intervals(copies, _merge_intervals(other_intervals)))
 
     t_wall_us = wall_tot / steps
     t_gpu_busy_us = gpu_busy_tot / steps
@@ -372,6 +416,13 @@ def attribute_from_profiler_trace(
         "steps_averaged": steps,
         "T_wall_measured_us": round(t_wall_us, 3),
         "T_gpu_busy_us": round(t_gpu_busy_us, 3),
+        "device_to_device_copies": {
+            "events_in_window": copy_count,
+            "payload_bytes_in_window": copy_bytes,
+            "busy_us_per_step": round(copy_us / steps, 3),
+            "overlap_with_other_gpu_work_us_per_step": round(overlap_us / steps, 3),
+            "exclusive_us_per_step": round(max(0.0, copy_us - overlap_us) / steps, 3),
+        },
         "modeled_canonical_floor_unclamped_us": round(t_canon_raw_us, 3) if has_model else None,
         "model_exceeds_measurement_discrepancy_us": round(model_discrepancy_us, 3) if has_model else None,
         "buckets_us": {

@@ -53,6 +53,20 @@ proofline diff examples/quickstart_models.py:mlp_block examples/quickstart_model
   --input 1,256,512 --gpu rtx5090_measured --markdown --fail-on-regression 5
 ```
 
+**在 CPU 上复现两个性能问题**
+
+克隆仓库后，在根目录执行 `python -m pip install -e .`，然后运行以下示例。
+
+```bash
+python -m examples.expert_roofline --rows 144 192 800
+proofline diff examples/mask_variants.py:MaskedFill examples/mask_variants.py:Where --input 1,32,2048,2048 --dtype bf16 --markdown
+```
+
+- **同一专家在两款卡上的瓶颈不同。** 假设权重从显存读入，[BF16 单专家示例](examples/expert_roofline.py) 在 192 行时的算术强度为 181.89 FLOP/B。代入[两款 RTX PRO 6000 的持续实测速率](https://github.com/EfficientMoE/MoE-Infinity/issues/307#issuecomment-6730700148)，Max-Q 的计算项较大，Server 的带宽项较大。这组估算不包括路由、启动开销和中间缓冲读写。
+- **模型估时相同，实测可能不同。** [两种掩码写法](examples/mask_variants.py) 在阶段模型中耗时相近。部分 eager 后端执行非原地 `masked_fill` 时会额外复制输入，见 [PyTorch 实例](https://github.com/pytorch/pytorch/issues/207404)。check 和 diff 会提示这一风险，估算中不收取固定的复制开销。
+
+已有 `torch.profiler` 导出的 Chrome trace 时，运行 `proofline gap --from-trace trace.json`。输出的 `device_to_device_copies` 只统计明确标注的 GPU 设备内复制。每步忙碌时间取复制区间的并集，独占时间再扣除与其他 GPU 活动重叠的部分。两者已包含在 GPU 忙碌时间内。事件数和载荷字节统计整个选定窗口，遇到截断或缺失大小时字节返回 null。具体来自哪个算子仍需核对时间线，由计算内核执行的复制可能没有独立的 memcpy 事件。
+
 **Python API：**
 
 ```python

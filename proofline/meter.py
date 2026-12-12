@@ -844,7 +844,15 @@ def analyze(
         t_stage_l2_rec = t_stage_fwd
 
     top = sorted(per.items(), key=lambda kv: -kv[1]["count"])[:12]
+    caveats: list[str] = []
+    if any(_short_op_name(key) == "masked_fill" for key in per):
+        caveats.append(
+            "Out-of-place masked_fill may copy its input in some eager backends. "
+            "The static estimate does not charge a backend-specific copy. "
+            "Check device_to_device_copies with proofline gap --from-trace TRACE.json."
+        )
     out: dict[str, Any] = {
+        "runtime_caveats": caveats,
         "ok": fwd_error is None,
         "error": fwd_error,
         "dtype": str(target_dtype).replace("torch.", ""),
@@ -898,6 +906,8 @@ def analyze(
         )
         if fwd_error:
             print("  trace error:", fwd_error)
+        for caveat in caveats:
+            print("  Note:", caveat)
         print(
             "  T_stage_fwd %.1f us | T_stage_train %.1f us | T_abs_floor %.1f us | T_eager %.1f us | binding=%s"
             % (

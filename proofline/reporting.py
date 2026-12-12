@@ -167,6 +167,9 @@ def render_html_report(
             f'<div class="tbl-wrap"><table><thead><tr>{th}</tr></thead><tbody>{"".join(trs)}</tbody></table></div></section>'
         )
 
+    caveat_html = "".join(
+        f'<p class="card">{_esc(note)}</p>' for note in payload.get("runtime_caveats", [])
+    )
     launch_html = ""
     launch = payload.get("launch_configs")
     if isinstance(launch, dict):
@@ -242,6 +245,7 @@ pre.cmd {{ margin:4px 0 0 0; padding:10px 12px; background:#0b0f14; border:1px s
     <div class="sub">Generated offline by Proofline &middot; Zero-GPU Roofline Report</div>
   </header>
   <section class="kpis">{kpi_html}</section>
+  {caveat_html}
   <div class="grid2">
     <section class="card">
       <h2>Interactive Log-Log Roofline</h2>
@@ -429,6 +433,9 @@ def diff_reports(
         "primary_regression_pct": round(prim_reg_pct, 2),
         "max_regression_pct": float(max_regression_pct) if max_regression_pct is not None else None,
         "gate_passed": gate_passed,
+        "runtime_caveats": list(dict.fromkeys(
+            note for report in (baseline, candidate) for note in report.get("runtime_caveats", [])
+        )),
         "metrics": rows,
     }
 
@@ -456,4 +463,6 @@ def format_diff_markdown(diff_res: dict[str, Any]) -> str:
         lines.append(
             f"| {r['metric']} ({r['unit']}) | {r['baseline']:.3g} | {r['candidate']:.3g} | {sign}{r['delta_pct']:.2f}% |"
         )
+    for note in diff_res.get("runtime_caveats", []):
+        lines.extend(["", f"> {note}"])
     return "\n".join(lines) + "\n"

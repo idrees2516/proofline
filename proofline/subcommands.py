@@ -237,6 +237,8 @@ def _cmd_check(argv: list[str]) -> None:
             f"  W={rep['W_GFLOP']:.3f} GF | Q_fused={rep['Q_fused_MB']:.2f} MB | "
             f"AI={rep['arithmetic_intensity']:.1f} FLOP/B | stages={rep['n_stages']}"
         )
+    for note in rep.get("runtime_caveats", []):
+        print(f"  Note: {note}")
     if advice_rep is not None:
         print_graph_advice(advice_rep)
     if z3_rep is not None:
@@ -458,7 +460,7 @@ def _cmd_diff(argv: list[str]) -> None:
         if a.html:
             gpu_obj, _ = _parse_gpu_spec(gpu_b_spec)
             render_html_report(
-                {**rep_b, "metrics": d["metrics"]},
+                {**rep_b, "metrics": d["metrics"], "runtime_caveats": d["runtime_caveats"]},
                 out_path=a.html,
                 title=f"Proofline Diff — {la} vs {lb}",
                 peak_tflops=float(gpu_obj.peak_flops(a.dtype)) / 1e12,
@@ -475,6 +477,8 @@ def _cmd_diff(argv: list[str]) -> None:
         print("-" * 62)
         for r in d["metrics"]:
             print("%-24s %12.3g %12.3g %+9.2f%%" % (f"{r['metric']} ({r['unit']})", r["baseline"], r["candidate"], r["delta_pct"]))
+        for note in d["runtime_caveats"]:
+            print(f"  Note: {note}")
 
     if not d["gate_passed"]:
         raise SystemExit(1)

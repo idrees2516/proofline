@@ -53,6 +53,20 @@ proofline diff examples/quickstart_models.py:mlp_block examples/quickstart_model
   --input 1,256,512 --gpu rtx5090_measured --markdown --fail-on-regression 5
 ```
 
+**Two performance investigations you can reproduce on CPU**
+
+Run these examples from a checkout after `python -m pip install -e .`.
+
+```bash
+python -m examples.expert_roofline --rows 144 192 800
+proofline diff examples/mask_variants.py:MaskedFill examples/mask_variants.py:Where --input 1,32,2048,2048 --dtype bf16 --markdown
+```
+
+- **Same expert, different bottlenecks.** At 192 rows the [BF16 expert](examples/expert_roofline.py) needs 181.89 FLOP/B under the cold-weight model. The sustained rates [reported for two RTX PRO 6000 variants](https://github.com/EfficientMoE/MoE-Infinity/issues/307#issuecomment-6730700148) put this case on the compute side for Max-Q and the bandwidth side for Server. These are estimates for a single expert, excluding routing, launch overhead and intermediate traffic.
+- **Same modeled time, different runtime.** [These masks](examples/mask_variants.py) can tie in the stage model. Some eager implementations of out-of-place `masked_fill` also copy the input ([PyTorch example](https://github.com/pytorch/pytorch/issues/207404)). The check and diff reports flag this possibility without adding a fixed penalty.
+
+If you have a Chrome trace exported by `torch.profiler`, run `proofline gap --from-trace trace.json`. In `device_to_device_copies`, busy time is the union of explicitly labelled GPU DtoD transfers. Exclusive time removes overlap with other observed GPU work. Both are per step and already included in GPU busy time. Event counts and payload bytes cover the entire selected window. Bytes are null for incomplete events or missing sizes. Check the timeline to identify the originating operation. Kernel-based copies may have no memcpy event.
+
 **Python API:**
 
 ```python
