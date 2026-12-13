@@ -2,13 +2,13 @@ English · [简体中文](README.zh-CN.md)
 
 # Proofline
 
-**Zero-GPU Roofline profiler for PyTorch, HuggingFace LLMs/MoEs, GGUF, and ONNX — size GPUs, rank `$/1M tok`, gate PR latency regressions on CPU CI, and optionally back bounds with Z3 + Lean 4 certificates.**
+**Zero-GPU Roofline profiler & low-level GPU optimization planner for PyTorch, HuggingFace LLMs/MoEs, GGUF, and ONNX — size GPUs, rank `$/1M tok`, synthesize tile/swizzle/Split-K/Stream-K plans, audit PTX/`ptxas`, and gate PR latency regressions on CPU CI.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![CI](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml)
 
-Before burning GPU hours or writing custom kernels, **Proofline** inspects PyTorch `nn.Module`s (`FakeTensorMode` on zero-VRAM `meta` tensors), HuggingFace `config.json` / `safetensors` headers, `.gguf` headers, and `.onnx` graphs strictly on CPU. It outputs concrete bottlenecks, SLO Goodput & hardware cost comparisons, ready-to-run `vLLM`/`SGLang`/`llama.cpp` commands, interactive offline HTML reports, PR diff tables, and optional machine-checked Z3/Lean 4 lower-bound certificates under an explicit idealized roofline/scheduling model.
+Before burning GPU hours or writing custom kernels, **Proofline** inspects PyTorch `nn.Module`s (`FakeTensorMode` on zero-VRAM `meta` tensors), HuggingFace `config.json` / `safetensors` headers, `.gguf` headers, and `.onnx` graphs strictly on CPU. It outputs concrete bottlenecks, low-level kernel/warp/SMEM/PTX optimization plans, SLO Goodput & hardware cost comparisons, ready-to-run `vLLM`/`SGLang`/`llama.cpp` commands, interactive offline HTML reports, PR diff tables, and optional Z3 constraint-conflict / counterexample checks under an explicit idealized roofline/scheduling model.
 
 ## Quickstart
 
@@ -38,10 +38,11 @@ H200                    8    yes  colocated    63492.8       0.1190
   llama.cpp: llama-server -m deepseek-v3-FP8.gguf -c 4608 --parallel 16 -fa on -ngl 999 -ctk q8_0 -ctv q8_0
 ```
 
-**2. Check any PyTorch module, HuggingFace `config.json`, `.gguf`, or `.onnx` (with HTML report & Z3):**
+**2. Check or optimize any PyTorch module, HuggingFace `config.json`, `.gguf`, or `.onnx` (with HTML report & Triton scaffold):**
 
 ```bash
-proofline check examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --advise --formal-z3 --html report.html
+proofline check examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --advise --html report.html
+proofline optimize examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --depth warp --emit-triton
 proofline check ./my-model/config.json --gpu h200 --quant fp8
 proofline check ./model.onnx --gpu rtx5090_measured
 ```
@@ -92,7 +93,7 @@ cmds = emit_launch_configs(deepseek_v3_config(), "8xh200", quant="fp8")
 
 ## Task Commands & Frontends
 
-Proofline provides 10 task-oriented CLI subcommands (while retaining 100% backwards compatibility with all legacy `--model` / `--llm` flags):
+Proofline provides 11 task-oriented CLI subcommands (while retaining 100% backwards compatibility with all legacy `--model` / `--llm` flags):
 
 | Command | Purpose | Supported Targets |
 | --- | --- | --- |
@@ -101,17 +102,20 @@ Proofline provides 10 task-oriented CLI subcommands (while retaining 100% backwa
 | `proofline diff <A> <B>` | Side-by-side model or hardware diff (`--gpu-b`), PR Markdown table, `--fail-on-regression PCT` | Any `check` target |
 | `proofline gap [target]` | Calibration scorecard (`--scorecard`), TorchInductor `output_code.py` fusion-break diff (`--inductor-code`), Chrome trace attribution (`--from-trace`) | PyTorch model / profiler JSON / Inductor dir |
 | `proofline plan <target>` | `--mode lora` (LoRA/QLoRA), `grpo` (RLVR post-training), `diffusion` (multi-step DiT/CFG), `train` (6-stage saturation), `parallel` (6D search), `fuse` (fusion blueprint, `--backward`) | PyTorch module, LLM preset, HF `config.json` |
-| `proofline blueprint <target> --input SHAPE` | Zero-GPU heuristic multi-kernel fusion planner (v1.9.0): 2D SRAM Halo tiles, Min-Cut L2 coarse edges, FlashAttention/FlashDecoding (`Br, Bc, split_kv, GQA`), Eval Static Cache (`Cached 2D FFT`), `--backward` joint Fwd+Bwd `dX`/`dW` separation & Checkmate rematerialization (`--recompute auto\|store_all\|recompute_cheap`, `--mem-budget-mb` demotion in `auto`), Mermaid, D2K `torch.autograd.Function` prompt & `--emit-tensorlean` Lean 4 `KernelSpec` | Traceable PyTorch `nn.Module` (`file.py:Class`) |
-| `proofline verify-ptx <target>` | Static/symbolic PTX & Triton audit: HB barriers, SMEM/TMA/`wgmma` races, divergence deadlocks, Z3 int32/loop/TMA counterexamples & inductive FP error bounds (`--strict`, `--json`) | `.ptx` file or `@triton.jit` (`file.py:kernel`) |
+| `proofline blueprint <target> --input SHAPE` | Zero-GPU heuristic multi-kernel fusion planner (v1.9.0): 2D SRAM Halo tiles, Min-Cut L2 coarse edges, FlashAttention/FlashDecoding (`Br, Bc, split_kv, GQA`), Eval Static Cache (`Cached 2D FFT`), `--backward` joint Fwd+Bwd `dX`/`dW` separation & Checkmate rematerialization (`--recompute auto\|store_all\|recompute_cheap`, `--mem-budget-mb` demotion in `auto`), Mermaid & paired `torch.autograd.Function` agent prompt | Traceable PyTorch `nn.Module` (`file.py:Class`) |
+| `proofline optimize <target> --input SHAPE` | Multi-layer low-level GPU optimization planner (`--depth graph\|kernel\|warp\|instruction`): tensor stride/16B vectorization & 32B warp coalescing, 32-bank SMEM padding & CuTe XOR swizzle synthesis, competitive GEMM/1x1-Conv schedule search (data-parallel vs. Split-K vs. Stream-K vs. warp-specialized), register-cliff occupancy & Little's Law in-flight checks, single-model counterfactual plans (`P0..P3`), optional Z3 schedule conflict check (`--formal-z3`), narrowed Triton autotune scaffold (`--emit-triton`), plus external `--ptx` / `--ptxas-log` / `--inductor-code` / `--from-trace` audits | Traceable PyTorch `nn.Module` (`file.py:Class`) |
+| `proofline verify-ptx <target>` | Static/symbolic PTX & Triton audit: HB barriers, SMEM/TMA/`wgmma` races, divergence deadlocks, Z3 int32/loop/TMA counterexamples, inductive FP error bounds, plus `--perf` static PTX performance & `--ptxas-log` compiled register/spill audit (`--strict`, `--json`) | `.ptx` file or `@triton.jit` (`file.py:kernel`) |
 | `proofline lint-triton <fn>` | Pre-GPU static Roofline, SM-wave fill, SMEM limit, pow2, atomic & mask audit | `@triton.jit` kernel (`file.py:kernel`) |
 | `proofline calibrate` | `--measure` 15-second live benchmark, `--inspect <json>`, `--submit <json>` for community profiles | Local CUDA / MPS / CPU |
-| `proofline mcp` | Pure-stdlib JSON-RPC 2.0 stdio MCP server exposing 8 diagnostic, blueprint & PTX-audit tools to coding agents | Claude Code, Codex, Cursor, Antigravity |
+| `proofline mcp` | Pure-stdlib JSON-RPC 2.0 stdio MCP server exposing 9 diagnostic, blueprint, low-level optimizer & PTX-audit tools to coding agents | Claude Code, Codex, Cursor, Antigravity |
 
-Example fusion blueprint runs (inference forward and joint forward+backward rematerialization):
+Example fusion blueprint and layered low-level optimizer runs:
 
 ```bash
 proofline blueprint examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured
 proofline blueprint examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --backward --recompute auto --mem-budget-mb 64
+proofline optimize examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --depth instruction --formal-z3 --emit-triton
+proofline verify-ptx kernel.ptx --arch sm_120 --perf --ptxas-log ptxas.log --strict
 ```
 
 Pure-stdlib frontends require **zero extra packages**:
@@ -144,13 +148,11 @@ Core analyzer (CPU-only compatible, zero GPU or NumPy needed):
 pip install git+https://github.com/kongtou20070406/proofline.git
 ```
 
-Include Z3 SMT + SymPy symbolic certification:
+Include optional Z3 SMT constraint/counterexample search + SymPy symbolic formulas:
 
 ```bash
 pip install "proofline[formal] @ git+https://github.com/kongtou20070406/proofline.git"
 ```
-
-For local Lean 4 verification, install [Lean 4](https://leanprover.github.io/) (`>= v4.34.1`, `lean` in `PATH` or `PROOFLINE_LEAN_BIN`).
 
 ## Hardware Presets & Calibration Scorecard
 
@@ -172,7 +174,7 @@ Proofline ships **34 built-in presets** (accepting multi-GPU `Nx` prefixes like 
 | `m4_ultra` / `m3_ultra` / `m4_max` / `apple_m4` | Apple Silicon | 80 / 40 / 10 | 256–16 GiB | 96–12 MB | 33.2–4.1 TF | 819–120 GB/s | Spec |
 | `cpu_epyc_9654` / `cpu_xeon_8592` | x86 AVX-512/AMX | 96 / 64 | 512 GiB | 384 / 320 MB | 5.5 / 4.8 TF | 460 / 307 GB/s | Spec |
 
-> *\*RTX 5090 theoretical datasheet peaks (`sm120`, 170 SMs @ 2.41 GHz, 512-bit 28 Gbps GDDR7 = 1,792 GB/s): dense BF16/FP16 Tensor Core is **209.5 TF** with FP32 accumulation (PyTorch/cuBLAS default; `rtx5090_measured` reaches 195.7 TF = 93.4%, FP32 95.0/104.8 TF = 90.6%, GDDR7 1,508/1,792 GB/s = 84.2%) and **419.0 TF** with FP16 accumulation or dense FP8 (`838.0 TF` dense NVFP4 / 2:4 sparse FP8).*
+> *\*RTX 5090 theoretical datasheet peaks (`sm120`, 170 SMs @ 2.41 GHz, 100 KiB SMEM/SM / 99 KiB opt-in/CTA, 48 warps/SM, 24 CTAs/SM, TMA + `mma.sync.aligned`, 512-bit 28 Gbps GDDR7 = 1,792 GB/s): dense BF16/FP16 Tensor Core is **209.5 TF** with FP32 accumulation (PyTorch/cuBLAS default; `rtx5090_measured` reaches 195.7 TF = 93.4%, FP32 95.0/104.8 TF = 90.6%, GDDR7 1,508/1,792 GB/s = 84.2%) and **419.0 TF** with FP16 accumulation or dense FP8 (`838.0 TF` dense NVFP4 / 2:4 sparse FP8).*
 
 **Datasheet Roofline vs. Measured Hardware Scorecard** (`proofline gap --scorecard`, mean datasheet attainment **85.1%**, gap closed by 15s `proofline calibrate --measure`):
 
@@ -203,14 +205,15 @@ proofline calibrate --submit profiles/my-gpu.json
 
 - **Zero-GPU GitHub Actions PR Regression Gate** ([`.github/actions/proofline-gate/action.yml`](.github/actions/proofline-gate/action.yml)): Runs on standard free CPU runners in seconds, posts a Markdown delta table to `$GITHUB_STEP_SUMMARY`, and exits non-zero when latency floor regresses beyond `max-regression-pct`.
 - **Single-File Offline HTML Reports (`--html report.html`)**: Generates a zero-dependency interactive HTML document with an SVG Log-Log Roofline scatter plot (hover/click each stage for FLOPs, Q bytes, and arithmetic intensity), Optimization Waterfall bar chart, launch commands, and economics/diff tables.
-- **Built-in Coding-Agent MCP Server (`proofline mcp`)**: Pure-stdlib JSON-RPC 2.0 stdio MCP transport (requires no external MCP SDK) exposing `proofline_check`, `proofline_fit`, `proofline_diff`, `proofline_advise`, `proofline_plan`, `proofline_lint_triton`, `proofline_blueprint`, and `proofline_verify_ptx` directly to coding agents.
-- **Roofline Kernel Fusion Blueprint (`proofline blueprint`, `plan_fusion_blueprint`, v1.9.0)**: Automatically partitions traceable PyTorch `nn.Module` graphs into heuristic fused kernels with PipeLink-style SM resource contracts (SMEM + register-pressure occupancy guard), 2D overlapped SRAM halo tiling (`k=0..3` rolled loops), Min-Cut L2-resident coarse edges (`BilinearUp` fused into consumer), `eval, no_grad` static weight caching (`Cached 2D FFT`), **Online-Softmax FlashAttention / Split-KV FlashDecoding + GQA** tiling (`Br, Bc, split_kv, causal/softcap/bias` fused on-the-fly), and **Joint Forward + Backward Rematerialization (`--backward`, `--recompute auto|store_all|recompute_cheap`, `--mem-budget-mb` demotion under `auto`)** — computing `save_to_hbm` vs. `recompute_in_bwd` activation budgets (saving compact `LSE` instead of $N^2$ attention matrices), separating critical-path `dX` from parallel `dW` / 2-stage deterministic DWConv `dW` reductions, fusing residual gradient fan-in, and emitting a joint `Forward`/`Backward` Mermaid diagram, a paired `torch.autograd.Function` D2K-Bench L1/L2/L3 agent prompt, and an optional joint Lean 4 `KernelSpec` skeleton (`--emit-tensorlean`).
+- **Built-in Coding-Agent MCP Server (`proofline mcp`)**: Pure-stdlib JSON-RPC 2.0 stdio MCP transport (requires no external MCP SDK) exposing `proofline_check`, `proofline_fit`, `proofline_diff`, `proofline_advise`, `proofline_plan`, `proofline_lint_triton`, `proofline_blueprint`, `proofline_verify_ptx`, and `proofline_optimize` directly to coding agents.
+- **Layered Low-Level GPU Optimizer (`proofline optimize`, `optimize_module`)**: Bridges graph-level bounds to kernel/warp/instruction design via per-architecture ISA & occupancy modeling (`proofline/arch_specs.py`, separating `sm90` WGMMA, `sm100` `tcgen05`+TMEM, and `sm120` TMA+`mma.sync` 99 KiB/CTA caps), tensor stride/16B alignment/32B warp-sector & 32-bank SMEM padding + CuTe XOR swizzle synthesis (`proofline/layout_analyzer.py`), competitive GEMM/1x1-Conv tile + Split-K/Stream-K/warp-specialized search with optional Z3 complete-domain feasibility (`proofline/schedule_solver.py`), and static PTX performance + matched `ptxas --verbose` register/spill & Inductor kernel inspection (`proofline/ptx_perf.py`). Every plan tags per-claim evidence provenance (`STATIC` / `DERIVED` / `ESTIMATED` / `COMPILED` / `MEASURED`, keeping paired candidate speedups `UNMEASURED` until verified on an idle GPU).
+- **Roofline Kernel Fusion Blueprint (`proofline blueprint`, `plan_fusion_blueprint`, v1.9.0)**: Automatically partitions traceable PyTorch `nn.Module` graphs into heuristic fused kernels with PipeLink-style SM resource contracts (SMEM + register-pressure occupancy guard), 2D overlapped SRAM halo tiling (`k=0..3` rolled loops), Min-Cut L2-resident coarse edges (`BilinearUp` fused into consumer), `eval, no_grad` static weight caching (`Cached 2D FFT`), **Online-Softmax FlashAttention / Split-KV FlashDecoding + GQA** tiling (`Br, Bc, split_kv, causal/softcap/bias` fused on-the-fly), and **Joint Forward + Backward Rematerialization (`--backward`, `--recompute auto|store_all|recompute_cheap`, `--mem-budget-mb` demotion under `auto`)** — computing `save_to_hbm` vs. `recompute_in_bwd` activation budgets (saving compact `LSE` instead of $N^2$ attention matrices), separating critical-path `dX` from parallel `dW` / 2-stage deterministic DWConv `dW` reductions, fusing residual gradient fan-in, and emitting a joint `Forward`/`Backward` Mermaid diagram and paired `torch.autograd.Function` implementation prompt.
 - **TorchInductor Fusion-Break Diff & `@triton.jit` Pre-Flight Linter**: `analyze_inductor_gap` parses TorchInductor `output_code.py` to count extra launches and intermediate HBM spills vs. canonical $G^*$; `proofline lint-triton` statically flags SM wave starvation, SMEM overflow, non-power-of-two `BLOCK_*` dims, global atomics, and unmasked loads before launching on GPU.
 
-### TensorLean-Inspired PTX & Triton Static/Symbolic Audit (`proofline verify-ptx`)
+### Static & Symbolic PTX / Triton Pre-GPU Audit (`proofline verify-ptx`)
 
-Inspired by [TensorLean (arXiv:2612.05654)](https://arxiv.org/abs/2612.05654), `proofline/ptx_verify.py` (`proofline verify-ptx` and MCP `proofline_verify_ptx`) runs a **static and symbolic pre-GPU rule audit** on `.ptx` assembly and `@triton.jit` kernels, plus an optional Lean 4 `KernelSpec` bridge (`emit_tensorlean_spec`, `run_tensorlean_bridge`):
-- **Scope**: Static happens-before barrier/sync/race/deadlock rules (missing `bar.sync`, Hopper `mbarrier`/`wgmma`/`cp.async.bulk` ordering, divergent barriers, cyclic waits), Z3 counterexample search (`int32` offset overflow, loop wraparound, unaligned TMA overwrites — uses optional `proofline[formal]` / `z3-solver` with deterministic pure-Python `static_fallback` when absent), inductive floating-point round-off bounds (`infer_fp_error_bound`), and candidate semiring loop invariants (`status="candidate"`). For `file.py:kernel` targets, Proofline imports the trusted Python module and also audits any attached `.asm["ptx"]`. `pass` indicates that the executed rule set reported no issues—it is **not** a full automated PTX theorem prover or hardware simulator. (`run_tensorlean_bridge(..., build=True)` executes a trusted local repo's `verify.py` or `lake build` only after Lean hygiene checks pass.)
+`proofline/ptx_verify.py` and `proofline/ptx_perf.py` (`proofline verify-ptx` and MCP `proofline_verify_ptx`) run a **static and symbolic pre-GPU rule & performance audit** on `.ptx` assembly and `@triton.jit` kernels:
+- **Scope**: Static happens-before barrier/sync/race/deadlock rules (missing `bar.sync`, Hopper `mbarrier`/`wgmma`/`cp.async.bulk` ordering, divergent barriers, cyclic waits), Z3 counterexample search (`int32` offset overflow, loop wraparound, unaligned TMA overwrites — uses optional `proofline[formal]` / `z3-solver` with deterministic pure-Python `static_fallback` when absent), inductive floating-point round-off bounds (`infer_fp_error_bound`), plus `--perf` / `--ptxas-log` static PTX instruction-mix, per-basic-block RAW chains, and matched `ptxas --verbose` register/spill/occupancy diagnostics. For `file.py:kernel` targets, Proofline imports the trusted Python module and audits any attached `.asm["ptx"]`. `pass` indicates that the executed rule set reported no issues—it is **not** a full automated PTX theorem prover or hardware simulator.
 
 ## Microarchitecture, Precision, Graph Advisor & Multi-GPU Parallelism
 
@@ -219,20 +222,17 @@ Inspired by [TensorLean (arXiv:2612.05654)](https://arxiv.org/abs/2612.05654), `
 - **Zero-Config Custom CUDA/Triton Synthesis (`proofline/auto_custom.py`)**: Automatically traces unseen `@triton.jit` kernels (via Python AST + grid evaluation), `torch.autograd.Function` extensions (sibling pure-PyTorch ref discovery or signature synthesis), and `TORCH_LIBRARY` ops without manual registration.
 - **Computation-Graph Optimization Waterfall & Training/Concurrency (`--advise`, `--train-saturate`, `--pack-jobs`, `--dist`, `--recommend-parallel`)**: Ranks graph rewrites by saved microseconds, detects recurrent L2 weight reuse (`B_free`), attributes offline `torch.profiler` Chrome traces into 4 buckets, plans 6-stage training saturation + multi-job packing, and models 6D distributed parallelism (`DP`/`ZeRO`/`FSDP`, `TP+SP`, `CP`, `PP`, `EP`) with Ring/Tree vs. NCCL 2.27/2.28 symmetric-memory collectives ([Every Microsecond Matters, arXiv:2607.16100](https://arxiv.org/abs/2607.16100)).
 
-## Machine-Checked Certificates & Explicit Assumptions (Z3 + SymPy + Lean 4)
+## Explicit Model Assumptions & Constraint Checks
 
-Proofline couples empirical CPU tracing with machine-checked certificates inside an **explicit idealized roofline and scheduling model**. These certificates verify arithmetic and logical consistency under the model's axioms—they do not independently verify real silicon microcode, driver behavior, or compiler passes. Every bound rests on three explicit assumption layers:
+Proofline's lower bounds and optimization plans operate inside an **explicit idealized roofline and scheduling model**. Constraint checks verify arithmetic and logical consistency under the model's axioms—they do not independently verify real silicon microcode, driver behavior, or compiler passes. Every bound rests on three explicit assumption layers:
 1. **DAG trace fidelity**: `FakeTensorMode` / FX / ONNX / HF config parsing faithfully captures runtime ops, tensor shapes, and dependencies (untraced Python side effects or dynamic data-dependent control flow fall outside the trace).
 2. **Compulsory work & I/O ($W, Q$)**: accounted FLOPs and memory traffic are unavoidable under the fixed algorithm, precision, or declared exact rewrite family $\mathcal{R}_{\text{exact}}$.
 3. **Idealized hardware model**: abstract machine constants ($F_{\text{eff}}, B, \text{L2}, N_{\text{SM}}, \tau$) and scheduling/cache/fusion axioms match the target hardware and compiler regime.
 
 Within that explicit model:
-- **Z3 SMT (`prove_lower_bound_z3`, `prove_microarch_bound_z3`, `prove_rewrite_family_z3`, `prove_distributed_step_z3`, `prove_concurrent_makespan_z3`)**: Encodes per-unit resource conservation, DAG precedence, and pigeonhole VRAM spill constraints, checking `UNSAT` (with minimal `unsat_core`) below the floor alongside a `SAT` feasibility witness.
-- **SymPy (`derive_symbolic_bounds`)**: Emits closed-form `W_fwd`, `W_train`, Hong–Kung tiled `Q_hk`, and compute-bound critical arithmetic intensity (`F / BW`).
-- **Lean 4 (pure `import Std`, zero `sorry`, `lean -DwarningAsError=true`)**:
-  - [`proofs/OperationalBounds.lean`](proofs/OperationalBounds.lean) & [`proofs/PebbleIOBounds.lean`](proofs/PebbleIOBounds.lean): Fubini per-tick capacity trace bounds and inductive cache-machine pigeonhole/Hong–Kung I/O theorems.
-  - [`proofs/PerfRulerBounds.lean`](proofs/PerfRulerBounds.lean), [`proofs/CanonicalEquiv.lean`](proofs/CanonicalEquiv.lean) & [`proofs/MoEAndDecodeBounds.lean`](proofs/MoEAndDecodeBounds.lean): Universal DAG makespan, implementation-invariant canonical bounds, quadratic KV-cache decode, and Top-$K$ MoE active-expert HBM envelopes (sample cert: [`proofs/examples/RecurrentWM_RTX5090_Cert.lean`](proofs/examples/RecurrentWM_RTX5090_Cert.lean)).
-  - [`proofs/ConcurrencyAndTrainingBounds.lean`](proofs/ConcurrencyAndTrainingBounds.lean) & [`proofs/DistributedCollectivesBounds.lean`](proofs/DistributedCollectivesBounds.lean): Multi-stream shared-unit conservation, overlap witnesses, NVLS multicast vs. Ring traffic, barrier-free collectives, SM stealing, and `1F1B` pipeline makespan theorems.
+- **Z3 constraint-conflict & counterexample finder (`prove_lower_bound_z3`, `prove_microarch_bound_z3`, `prove_schedule_z3`, `prove_rewrite_family_z3`, `prove_distributed_step_z3`, `prove_concurrent_makespan_z3`)**: Encodes per-unit resource conservation, DAG precedence, finite discrete GEMM schedule domains, and pigeonhole VRAM spill constraints, pinpointing which constraint (`unsat_core`) blocks a target latency or returning a concrete feasible `SAT` witness (plus `int32`/loop/TMA bug counterexamples in `verify-ptx`).
+- **SymPy symbolic formulas (`derive_symbolic_bounds`)**: Emits closed-form `W_fwd`, `W_train`, Hong–Kung tiled `Q_hk`, and compute-bound critical arithmetic intensity (`F / BW`).
+- **Optional algebraic model reference (`proofs/`)**: Self-contained Lean 4 files under [`proofs/`](proofs/OperationalBounds.lean) (not required at runtime) cross-check the arithmetic consistency of the idealized roofline, pebbling, MoE, concurrency, and distributed inequalities inside the abstract model.
 
 ## Contributing & License
 

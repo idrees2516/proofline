@@ -223,6 +223,50 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "proofline_optimize",
+        "description": (
+            "Multi-layer zero-GPU low-level optimization planner: tensor stride/layout/coalescing audit, "
+            "SMEM 32-bank conflict & XOR-swizzle analysis, competitive GEMM tile/Split-K/Stream-K solver, "
+            "independent counterfactual plan comparison, optional Z3 schedule certificates, PTX/ptxas/Inductor "
+            "static audits, per-metric evidence provenance, and narrowed Triton autotune configs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "'file.py:Class(k=v)' or 'module:factory'"},
+                "input_spec": {"type": "string", "description": "Input shape/spec e.g. '1,256,512' or '2,64,128,128'"},
+                "gpu": {"type": "string", "default": "rtx5090_measured"},
+                "dtype": {"type": "string", "default": "bf16"},
+                "depth": {"type": "string", "enum": ["graph", "kernel", "warp", "instruction"], "default": "warp"},
+                "top_k": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
+                "eval_mode": {"type": "boolean", "description": "Defaults to false when include_backward=true, else true"},
+                "include_backward": {"type": "boolean", "default": False},
+                "recompute_policy": {
+                    "type": "string",
+                    "enum": ["auto", "store_all", "recompute_cheap"],
+                    "description": "Allowed only when include_backward=true (defaults to 'auto')",
+                },
+                "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
+                "max_regs_per_thread": {"type": "integer", "default": 128, "minimum": 1, "maximum": 255},
+                "emit_triton": {"type": "boolean", "default": False},
+                "use_z3": {"type": "boolean", "default": False},
+                "ptx_source": {"type": "string"},
+                "ptxas_log": {"type": "string"},
+                "inductor_code": {"type": "string"},
+                "trace_json": {"type": "string"},
+            },
+            "required": ["target", "input_spec"],
+            "if": {
+                "properties": {"include_backward": {"const": True}},
+                "required": ["include_backward"],
+            },
+            "else": {
+                "not": {"anyOf": [{"required": ["recompute_policy"]}, {"required": ["memory_budget_mb"]}]},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -553,6 +597,100 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             )
         except KeyError as exc:
             raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
+
+    if name == "proofline_optimize":
+        import math
+        from .meter import _parse_dtype
+        from .optimizer import VALID_DEPTHS, optimize_module
+
+        allowed = {
+            "target", "input_spec", "gpu", "dtype", "depth", "top_k", "eval_mode",
+            "include_backward", "recompute_policy", "memory_budget_mb",
+            "max_regs_per_thread", "emit_triton", "use_z3",
+            "ptx_source", "ptxas_log", "inductor_code", "trace_json",
+        }
+        unknown = set(args.keys()) - allowed
+        if unknown:
+            raise ValueError(f"unknown argument(s) for proofline_optimize: {', '.join(sorted(unknown))}")
+        target = args.get("target")
+        input_spec = args.get("input_spec")
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("proofline_optimize requires a non-empty string 'target'")
+        if not isinstance(input_spec, str) or not input_spec.strip():
+            raise ValueError("proofline_optimize requires a non-empty string 'input_spec'")
+        gpu_spec = args.get("gpu", "rtx5090_measured")
+        dtype = args.get("dtype", "bf16")
+        depth = args.get("depth", "warp")
+        top_k = args.get("top_k", 3)
+        include_backward = args.get("include_backward", False)
+        if not isinstance(include_backward, bool):
+            raise ValueError("include_backward must be a boolean")
+        eval_mode = args.get("eval_mode", not include_backward)
+        if not isinstance(eval_mode, bool):
+            raise ValueError("eval_mode must be a boolean")
+        recompute_policy = args.get("recompute_policy")
+        memory_budget_mb = args.get("memory_budget_mb")
+        if not include_backward and (recompute_policy is not None or memory_budget_mb is not None):
+            raise ValueError("recompute_policy and memory_budget_mb require include_backward=true")
+        if recompute_policy is not None:
+            if not isinstance(recompute_policy, str) or recompute_policy not in ("auto", "store_all", "recompute_cheap"):
+                raise ValueError("recompute_policy must be one of 'auto', 'store_all', 'recompute_cheap'")
+        if memory_budget_mb is not None:
+            if isinstance(memory_budget_mb, bool) or not isinstance(memory_budget_mb, (int, float)) or not math.isfinite(float(memory_budget_mb)) or float(memory_budget_mb) <= 0.0:
+                raise ValueError("memory_budget_mb must be a finite number > 0")
+        max_regs = args.get("max_regs_per_thread", 128)
+        emit_triton = args.get("emit_triton", False)
+        use_z3 = args.get("use_z3", False)
+        if not isinstance(gpu_spec, str) or not gpu_spec.strip():
+            raise ValueError("gpu must be a non-empty string")
+        if not isinstance(dtype, str) or not dtype.strip():
+            raise ValueError("dtype must be a non-empty string")
+        _parse_dtype(dtype)
+        if not isinstance(depth, str) or depth.strip().lower() not in VALID_DEPTHS:
+            raise ValueError(f"depth must be one of {VALID_DEPTHS}")
+        depth_norm = depth.strip().lower()
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1 or top_k > 20:
+            raise ValueError("top_k must be an integer in [1, 20]")
+        if isinstance(max_regs, bool) or not isinstance(max_regs, int) or max_regs < 1 or max_regs > 255:
+            raise ValueError("max_regs_per_thread must be an integer in [1, 255]")
+        if not isinstance(emit_triton, bool):
+            raise ValueError("emit_triton must be a boolean")
+        if not isinstance(use_z3, bool):
+            raise ValueError("use_z3 must be a boolean")
+        opt_strs: dict[str, str | None] = {}
+        for k_opt in ("ptx_source", "ptxas_log", "inductor_code", "trace_json"):
+            if k_opt in args:
+                val = args[k_opt]
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"{k_opt} must be a non-empty string when provided")
+                opt_strs[k_opt] = val
+            else:
+                opt_strs[k_opt] = None
+        try:
+            gpu, _ = parse_device_spec(gpu_spec)
+        except KeyError as exc:
+            raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
+        inp = parse_input_spec(input_spec)
+        _lbl, model = _instantiate_model(target, meta_init=True)
+        return optimize_module(
+            model,
+            inp,
+            gpu=gpu,
+            dtype=dtype,
+            depth=depth_norm,
+            top_k=top_k,
+            eval_mode=eval_mode,
+            include_backward=include_backward,
+            recompute_policy=recompute_policy or "auto",
+            memory_budget_mb=float(memory_budget_mb) if memory_budget_mb is not None else None,
+            max_regs_per_thread=max_regs,
+            emit_triton=emit_triton,
+            use_z3=use_z3,
+            ptx_source=opt_strs["ptx_source"],
+            ptxas_log=opt_strs["ptxas_log"],
+            inductor_code=opt_strs["inductor_code"],
+            trace_json=opt_strs["trace_json"],
+        )
 
     raise KeyError(f"unknown tool: {name}")
 

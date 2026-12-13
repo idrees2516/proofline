@@ -671,17 +671,33 @@ def parse_inductor_code(source_or_path: str | Path) -> dict[str, Any]:
             intermediate_bytes += float(_prod(dims)) * float(dtype_bytes(dt_name))
             n_allocs += 1
 
-    # Detect consecutive fusion breaks (e.g., two back-to-back pointwise/reduction Triton kernels)
+    # Detect consecutive Triton fusion breaks (backwards-compatible) + separate extern GEMM epilogue candidates
     fusion_breaks: list[dict[str, Any]] = []
+    extern_epilogue_candidates: list[dict[str, Any]] = []
     for i in range(len(kernels) - 1):
         a, b = kernels[i], kernels[i + 1]
         if a["kind"] in ("poi", "red", "per") and b["kind"] in ("poi", "red", "per"):
+            if a["kind"] == "poi" and b["kind"] in ("red", "per"):
+                reason = "pointwise_to_reduction_axis_or_multi_consumer_break"
+            elif a["kind"] in ("red", "per") and b["kind"] == "poi":
+                reason = "reduction_epilogue_not_fused_into_producer"
+            else:
+                reason = "consecutive_triton_elementwise_or_reduction_unfused"
             fusion_breaks.append(
                 {
                     "line": b["line"],
                     "prev_kernel": a["kernel"],
                     "next_kernel": b["kernel"],
-                    "reason": "consecutive_triton_elementwise_or_reduction_unfused",
+                    "reason": reason,
+                }
+            )
+        elif a["kind"] == "extern" and b["kind"] == "poi":
+            extern_epilogue_candidates.append(
+                {
+                    "line": b["line"],
+                    "prev_kernel": a["kernel"],
+                    "next_kernel": b["kernel"],
+                    "reason": "extern_gemm_epilogue_not_fused (candidate for cuBLASLt/CUTLASS EVT or Triton GEMM epilogue)",
                 }
             )
 
@@ -694,6 +710,7 @@ def parse_inductor_code(source_or_path: str | Path) -> dict[str, Any]:
         "intermediate_alloc_MB": round(intermediate_bytes / 1e6, 4),
         "n_fusion_breaks": len(fusion_breaks),
         "fusion_breaks": fusion_breaks,
+        "extern_epilogue_candidates": extern_epilogue_candidates,
         "kernels": kernels,
     }
 
@@ -714,7 +731,10 @@ def analyze_inductor_gap(
     else:
         device = gpu or GPU_PRESETS["rtx5090_measured"]
 
+    from .ptx_perf import inspect_inductor_kernels
+
     ind = parse_inductor_code(inductor_source)
+    ind_kernels = inspect_inductor_kernels(inductor_source, device=device)
     canon = canonical_report(model, example_input, gpu=device, dtype=dtype, phase="fwd")
     canon_nodes = int(
         canon.get("n_canonical_nodes")
@@ -738,6 +758,7 @@ def analyze_inductor_gap(
         "extra_kernel_launches": extra_launches,
         "n_fusion_breaks": ind["n_fusion_breaks"],
         "fusion_breaks": ind["fusion_breaks"],
+        "extern_epilogue_candidates": ind["extern_epilogue_candidates"],
         "inductor_intermediate_alloc_MB": ind["intermediate_alloc_MB"],
         "canonical_Q_min_MB": round(canon_q_mb, 4),
         "T_canonical_floor_us": round(t_canon_us, 3),
@@ -746,6 +767,7 @@ def analyze_inductor_gap(
             "extra_launch_us": round(extra_launch_us, 3),
             "extra_hbm_spill_us": round(extra_spill_us, 3),
         },
+        "triton_kernel_details": ind_kernels["kernels"],
     }
 
 

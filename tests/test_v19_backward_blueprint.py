@@ -1210,7 +1210,7 @@ def test_cli_and_live_mcp_backward_blueprint(tmp_path: Path) -> None:
     assert resps[1]["result"]["serverInfo"]["version"] == pkg_ver
 
     tools = {t["name"]: t for t in resps[2]["result"]["tools"]}
-    assert len(tools) == 8
+    assert len(tools) == 9
     bp_props = tools["proofline_blueprint"]["inputSchema"]["properties"]
     assert bp_props["recompute_policy"]["enum"] == ["auto", "store_all", "recompute_cheap"]
     assert bp_props["memory_budget_mb"]["exclusiveMinimum"] == 0.0

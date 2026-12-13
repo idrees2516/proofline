@@ -11,6 +11,15 @@ from .advisor import (
     diagnose,
     print_graph_advice,
 )
+from .arch_specs import (
+    ArchCapability,
+    allocated_regs_per_warp,
+    compute_littles_law_hiding,
+    compute_sm_occupancy,
+    get_arch_capability,
+    quantize_regs_per_thread,
+    recommend_async_pipeline_note,
+)
 from .autodiff_bounds import (
     ComputeDAG,
     OpNode,
@@ -64,6 +73,13 @@ from .distributed import (
 from .fusion_blueprint import KernelContract, plan_fusion_blueprint
 from .graph_rewrites import RewriteGroup, RewriteVariant, enumerate_rewrite_candidates
 from .latency_bounds import phase_report, print_phase_report, trace_stages
+from .layout_analyzer import (
+    analyze_dag_layouts,
+    analyze_smem_bank_conflicts,
+    analyze_warp_coalescing,
+    classify_tensor_layout,
+    max_legal_vector_width,
+)
 from .llm_moe import (
     LLMConfig,
     LLMQuantSpec,
@@ -97,7 +113,9 @@ from .microarch import (
     microarch_report,
     print_hardware_compare,
 )
+from .optimizer import format_optimization_plan, optimize_module
 from .precision import PrecisionSpec, precision_sweep, print_precision_sweep
+from .ptx_perf import audit_ptx_performance, inspect_inductor_kernels, parse_ptxas_log
 from .ptx_verify import (
     emit_tensorlean_spec,
     infer_fp_error_bound,
@@ -113,6 +131,7 @@ from .recurrent_and_gap import (
     sweep_2d_phase_surface,
 )
 from .reporting import diff_reports, format_diff_markdown, render_html_report
+from .schedule_solver import prove_schedule_z3, solve_2d_tile_pareto, solve_gemm_schedule
 from .training_and_concurrency import (
     ConcurrentWorkloadSpec,
     analyze_concurrent_workloads,
@@ -171,6 +190,26 @@ __all__ = [
     "advise_gguf_graph",
     "diagnose",
     "print_graph_advice",
+    "ArchCapability",
+    "allocated_regs_per_warp",
+    "get_arch_capability",
+    "quantize_regs_per_thread",
+    "compute_sm_occupancy",
+    "compute_littles_law_hiding",
+    "recommend_async_pipeline_note",
+    "classify_tensor_layout",
+    "max_legal_vector_width",
+    "analyze_warp_coalescing",
+    "analyze_smem_bank_conflicts",
+    "analyze_dag_layouts",
+    "solve_gemm_schedule",
+    "solve_2d_tile_pareto",
+    "prove_schedule_z3",
+    "audit_ptx_performance",
+    "parse_ptxas_log",
+    "inspect_inductor_kernels",
+    "optimize_module",
+    "format_optimization_plan",
     "analyze_recurrent_rollout",
     "sweep_2d_phase_surface",
     "attribute_from_profiler_trace",

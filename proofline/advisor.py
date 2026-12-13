@@ -269,9 +269,13 @@ def advise_torch_graph(
             )
         )
 
-    # 5. Standalone Skinny-Matrix SM Wave Starvation (`CTAs < 0.5 * N_SM`, excluding nodes already claimed in #2)
+    # 5. Standalone Skinny-Matrix SM Wave Starvation (`CTAs < 0.5 * N_SM`, solved via real schedule competition!)
+    from .layout_analyzer import analyze_dag_layouts
+    from .schedule_solver import solve_gemm_schedule
+
     skinny_nodes: list[dict[str, Any]] = []
-    skinny_wave_s = 0.0
+    skinny_saved_us = 0.0
+    skinny_strategy_hints: list[str] = []
     for node in raw_dag.nodes:
         if node.id in horizontally_fused_node_ids:
             continue
@@ -280,18 +284,84 @@ def advise_torch_graph(
             b_v = int(node.attrs.get("batch", 1))
             wp_s, n_ctas, occ = _cta_wave_penalty_s(m_v, n_v, k_v, b_v, node.W_fwd, device, dtype)
             if occ < 0.5 and wp_s * 1e6 > 0.2:
-                skinny_wave_s += wp_s
-                skinny_nodes.append({"id": node.id, "shape_mnk": (m_v, n_v, k_v), "ctas": n_ctas, "sm_occ": round(occ, 3)})
+                gs = solve_gemm_schedule(
+                    m_v, n_v, k_v, batch=b_v, dtype=dtype, device=device, top_k=2,
+                    target_name=f"{node.name}(id={node.id})",
+                )
+                best_s = gs.get("best_schedule")
+                realizable_us = float(gs.get("est_saved_vs_naive_us", 0.0))
+                if realizable_us <= 0.05:
+                    realizable_us = min(wp_s * 1e6, max(0.0, wp_s * 1e6 * 0.5))
+                skinny_saved_us += realizable_us
+                entry = {
+                    "id": node.id,
+                    "shape_mnk": (m_v, n_v, k_v),
+                    "naive_ctas": n_ctas,
+                    "sm_occ": round(occ, 3),
+                    "realizable_saved_us": round(realizable_us, 3),
+                }
+                if best_s is not None:
+                    entry["best_schedule"] = {
+                        "kind": best_s["schedule_kind"],
+                        "tile": (best_s["BLOCK_M"], best_s["BLOCK_N"], best_s["BLOCK_K"]),
+                        "split_k": best_s["split_k"],
+                        "ctas": best_s["cta_count"],
+                        "wave_efficiency": best_s["wave_efficiency"],
+                        "workspace_mib": best_s["split_k_workspace_mib"],
+                    }
+                    if len(skinny_strategy_hints) < 2:
+                        skinny_strategy_hints.append(
+                            f"{best_s['schedule_kind']} {best_s['BLOCK_M']}x{best_s['BLOCK_N']}x{best_s['BLOCK_K']} "
+                            f"(split_k={best_s['split_k']}, {best_s['cta_count']} CTAs, ws={best_s['split_k_workspace_mib']:.2f} MiB)"
+                        )
+                skinny_nodes.append(entry)
     if skinny_nodes:
+        hint_str = f" Top solved candidate(s): {'; '.join(skinny_strategy_hints)}." if skinny_strategy_hints else ""
         raw_items.append(
             (
                 "sm_wave_starvation_split_k",
                 f"{len(skinny_nodes)} skinny GEMM node(s) (<50% of {device.sm_count} SMs)",
-                skinny_wave_s * 1e6,
+                skinny_saved_us,
                 True,
-                f"Enable Split-K reduction or persistent horizontal GEMM grouping on {len(skinny_nodes)} narrow projections "
-                f"that currently launch fewer CTAs than {device.sm_count} SMs.",
+                f"Retile narrow projections or use Split-K/Stream-K (pricing FP32 workspace & reduction cost) on "
+                f"{len(skinny_nodes)} GEMM(s) launching fewer CTAs than {device.sm_count} SMs.{hint_str}",
                 {"skinny_nodes": skinny_nodes[:8], "node_ids": [sn["id"] for sn in skinny_nodes]},
+            )
+        )
+
+    # 5b. Tensor Layout, Implicit Copy Materialization & Vector Alignment Diagnostics
+    layout_rep = analyze_dag_layouts(raw_dag, device)
+    if float(layout_rep["est_explicit_copy_us"]) > 0.2 or layout_rep["coalescing_hotspots"] or layout_rep["alignment_issues"]:
+        n_cp = int(layout_rep["n_copy_events"])
+        n_coal = int(layout_rep["n_coalescing_hotspots"])
+        n_al = int(layout_rep["n_alignment_issues"])
+        lay_saved_us = float(layout_rep["est_explicit_copy_us"])
+        parts_lbl: list[str] = []
+        if n_cp:
+            parts_lbl.append(f"{n_cp} copy/layout op(s) ({layout_rep['total_explicit_copy_mb']:.2f} MB)")
+        if n_coal:
+            parts_lbl.append(f"{n_coal} warp-coalescing hotspot(s)")
+        if n_al:
+            parts_lbl.append(f"{n_al} sub-16B alignment issue(s)")
+        plan_hint = (
+            layout_rep["layout_plans"][0]["title"]
+            if layout_rep["layout_plans"]
+            else "Eliminate layout-thrash `.contiguous()` copies and align innermost dims to 16B for `LDG.128`/TMA."
+        )
+        raw_items.append(
+            (
+                "tensor_layout_and_coalescing",
+                ", ".join(parts_lbl),
+                max(0.25, lay_saved_us) if (n_cp or n_coal or n_al) else 0.0,
+                True,
+                f"{plan_hint} (DERIVED stride/sector audit; verify downstream op layout compatibility before changing memory_format).",
+                {
+                    "n_copy_events": n_cp,
+                    "total_explicit_copy_mb": layout_rep["total_explicit_copy_mb"],
+                    "n_coalescing_hotspots": n_coal,
+                    "n_alignment_issues": n_al,
+                    "layout_plans": layout_rep["layout_plans"][:3],
+                },
             )
         )
 

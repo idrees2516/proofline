@@ -30,7 +30,7 @@ def _suppress_faketensor_logs():
         logger.disabled = prev_disabled
 
 KNOWN_SUBCOMMANDS = frozenset(
-    {"check", "fit", "diff", "gap", "plan", "blueprint", "verify-ptx", "calibrate", "lint-triton", "mcp"}
+    {"check", "fit", "diff", "gap", "plan", "blueprint", "optimize", "verify-ptx", "calibrate", "lint-triton", "mcp"}
 )
 
 
@@ -879,6 +879,8 @@ def _cmd_verify_ptx(argv: list[str]) -> None:
     p.add_argument("--tol-mode", choices=("allclose", "scaled", "equal"), default=None, help="Tolerance comparison mode")
     p.add_argument("--input-bound", type=float, default=6.0, help="Bounded input magnitude [-B, B] for FP error bounds")
     p.add_argument("--no-z3", action="store_true", help="Disable Z3 symbolic offset/loop checks")
+    p.add_argument("--perf", action="store_true", help="Also run static PTX performance/pipeline/spill audit")
+    p.add_argument("--ptxas-log", default=None, help="Optional ptxas --verbose output file for COMPILED register/spill audit")
     p.add_argument("--json", action="store_true", help="Emit strict JSON report")
     p.add_argument("--strict", action="store_true", help="Exit 1 on high-severity findings or fail/parse_error status")
     a = p.parse_args(argv)
@@ -976,7 +978,15 @@ def _cmd_verify_ptx(argv: list[str]) -> None:
                 use_z3=use_z3,
                 input_bound=a.input_bound,
             )
+            if a.perf or a.ptxas_log:
+                from .ptx_perf import audit_ptx_performance
+
+                rep["perf_audit"] = audit_ptx_performance(
+                    ptx_src, arch=ptx_arch, ptxas_log=a.ptxas_log
+                )
     else:
+        if a.perf or a.ptxas_log:
+            raise ValueError("--perf and --ptxas-log currently require a '.ptx' file or raw PTX target (not a Python Triton target)")
         triton_gpu = a.arch
         if triton_gpu is not None:
             low_arch = triton_gpu.strip().lower()
@@ -1015,9 +1025,24 @@ def _cmd_verify_ptx(argv: list[str]) -> None:
                 print(f"  [{sev} {code}] {msg}")
             else:
                 print(f"  - {item}")
+        perf_rep = rep.get("perf_audit")
+        if isinstance(perf_rep, dict):
+            print(
+                f"[Perf-Audit] arch={perf_rep.get('target_arch')} | kernels={perf_rep.get('n_kernels')} | "
+                f"findings={perf_rep.get('n_findings')} (high={perf_rep.get('high_severity_count')})"
+            )
+            for pf in perf_rep.get("findings") or []:
+                print(f"  [{str(pf.get('severity', 'info')).upper()} {pf.get('code')}] {pf.get('message')}")
+                if pf.get("fix"):
+                    print(f"    Fix: {pf['fix']}")
 
     if a.strict:
-        findings = rep.get("findings") or rep.get("warnings") or []
+        perf_rep = rep.get("perf_audit") if isinstance(rep.get("perf_audit"), dict) else {}
+        findings = [
+            *(rep.get("findings") or []),
+            *(rep.get("warnings") or []),
+            *(perf_rep.get("findings") or []),
+        ]
         has_high = any(
             isinstance(f, dict) and str(f.get("severity", "")).lower() in ("high", "critical", "error")
             for f in findings
@@ -1090,6 +1115,80 @@ def _cmd_lint_triton(argv: list[str]) -> None:
         print(f"  [{w['severity'].upper()} {w['code']}] {w['message']}")
 
 
+def _cmd_optimize(argv: list[str]) -> None:
+    from .cli import _instantiate_model, parse_input_spec
+    from .optimizer import VALID_DEPTHS, format_optimization_plan, optimize_module
+
+    p = argparse.ArgumentParser(
+        prog="proofline optimize",
+        description=(
+            "Multi-layer zero-GPU low-level optimization planner: tensor layout/coalescing, "
+            "SMEM bank-conflict swizzle, competitive tile/Split-K/Stream-K solver, counterfactual "
+            "Pareto plans, optional Z3 schedule certificates, and narrowed Triton autotune configs."
+        ),
+    )
+    p.add_argument("target", help="'file.py:Class(k=v)' or 'module:factory' for a PyTorch nn.Module")
+    p.add_argument("--input", required=True, help="Input shape/spec e.g. '1,256,512' or '2,64,128,128'")
+    p.add_argument("--gpu", default="rtx5090_measured", help="Target GPU preset or calibrated JSON")
+    p.add_argument("--dtype", default="bf16", help="Element dtype (bf16|fp16|fp32|fp8|tf32)")
+    p.add_argument("--depth", choices=VALID_DEPTHS, default="warp", help="Analysis depth (graph|kernel|warp|instruction)")
+    p.add_argument("--top-k", type=int, default=3, help="Top-K candidate schedules per heavy GEMM/Conv")
+    p.add_argument("--train", action="store_true", help="Analyze training forward graph (eval_mode=False)")
+    p.add_argument("--backward", action="store_true", help="Include joint forward+backward blueprint & rematerialization")
+    p.add_argument("--recompute", choices=("auto", "store_all", "recompute_cheap"), default=None, help="Activation rematerialization policy (requires --backward)")
+    p.add_argument("--mem-budget-mb", type=float, default=None, help="Activation memory budget in MB (requires --backward)")
+    p.add_argument("--max-regs", type=int, default=128, help="Register pressure guardrail (regs/thread, 1..255)")
+    p.add_argument("--emit-triton", action="store_true", help="Emit narrowed @triton.autotune configs & parity/bench harness")
+    p.add_argument("--z3", action="store_true", help="Run Z3 SMT discrete schedule feasibility certificate")
+    p.add_argument("--ptx", default=None, help="Optional .ptx file to run static instruction/pipeline audit")
+    p.add_argument("--ptxas-log", default=None, help="Optional ptxas --verbose output file for COMPILED register/spill audit")
+    p.add_argument("--inductor-code", default=None, help="Optional TorchInductor output_code.py / debug dir")
+    p.add_argument("--from-trace", default=None, help="Optional Chrome trace JSON for baseline profiler trace observations")
+    p.add_argument("--json", action="store_true", help="Emit strict JSON report")
+    a = p.parse_args(argv)
+
+    if a.top_k <= 0 or a.top_k > 20:
+        raise ValueError(f"--top-k must be in [1, 20], got {a.top_k}")
+    if a.max_regs <= 0 or a.max_regs > 255:
+        raise ValueError(f"--max-regs must be in [1, 255], got {a.max_regs}")
+    if a.recompute is not None and not a.backward:
+        raise ValueError("--recompute requires --backward")
+    if a.mem_budget_mb is not None:
+        if not math.isfinite(a.mem_budget_mb) or a.mem_budget_mb <= 0.0:
+            raise ValueError(f"--mem-budget-mb must be finite and > 0, got {a.mem_budget_mb!r}")
+        if not a.backward:
+            raise ValueError("--mem-budget-mb requires --backward")
+
+    with (contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext()):
+        gpu, _ = _parse_gpu_spec(a.gpu)
+        inp = parse_input_spec(a.input)
+        with _suppress_faketensor_logs():
+            _lbl, model = _instantiate_model(a.target, meta_init=True)
+            rep = optimize_module(
+                model,
+                inp,
+                gpu=gpu,
+                dtype=a.dtype,
+                depth=a.depth,
+                top_k=a.top_k,
+                eval_mode=not (a.train or a.backward),
+                include_backward=bool(a.backward),
+                recompute_policy=a.recompute or "auto",
+                memory_budget_mb=a.mem_budget_mb,
+                max_regs_per_thread=a.max_regs,
+                emit_triton=bool(a.emit_triton),
+                use_z3=bool(a.z3),
+                ptx_source=a.ptx,
+                ptxas_log=a.ptxas_log,
+                inductor_code=a.inductor_code,
+                trace_json=a.from_trace,
+            )
+    if a.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        print(format_optimization_plan(rep))
+
+
 def run_subcommand(argv: list[str]) -> bool:
     """Dispatch `argv` if `argv[0]` is a known verb subcommand. Returns True if handled."""
     if not argv or argv[0] not in KNOWN_SUBCOMMANDS:
@@ -1107,6 +1206,8 @@ def run_subcommand(argv: list[str]) -> bool:
         _cmd_plan(rest)
     elif cmd == "blueprint":
         _cmd_blueprint(rest)
+    elif cmd == "optimize":
+        _cmd_optimize(rest)
     elif cmd == "verify-ptx":
         _cmd_verify_ptx(rest)
     elif cmd == "calibrate":

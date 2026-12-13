@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "proofline"
 version = "1.9.0"
-description = "Zero-GPU PyTorch, HuggingFace LLM/MoE, GGUF, and ONNX Roofline profiler with SLO economics, launch emitters, MCP server, and Z3 + Lean 4 certificates."
+description = "Zero-GPU PyTorch, HuggingFace LLM/MoE, GGUF, and ONNX Roofline profiler & low-level GPU optimization planner (layout, tiling, swizzle, PTX audit, SLO economics, CPU CI gate, and MCP server)."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 authors = [{ name = "kongtou20070406" }]
-keywords = ["pytorch", "roofline", "latency", "llm", "moe", "onnx", "mcp", "z3", "lean4", "gpu"]
+keywords = ["pytorch", "roofline", "latency", "cuda", "triton", "ptx", "llm", "moe", "onnx", "mcp", "z3", "gpu"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",

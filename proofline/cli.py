@@ -590,8 +590,8 @@ def _main_impl(argv: list[str] | None = None) -> None:
 
     p = argparse.ArgumentParser(
         description=(
-            "Zero-GPU PyTorch, LLM, GGUF, and ONNX Roofline profiler with Z3 + Lean 4 certificates. "
-            "Subcommands: check | fit | diff | gap | plan | blueprint | verify-ptx | calibrate | lint-triton | mcp"
+            "Zero-GPU PyTorch, LLM, GGUF, and ONNX Roofline profiler & low-level GPU optimization planner. "
+            "Subcommands: check | fit | diff | gap | plan | blueprint | optimize | verify-ptx | calibrate | lint-triton | mcp"
         )
     )
     p.add_argument("--version", action="version", version=f"proofline {__version__}")

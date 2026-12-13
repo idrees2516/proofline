@@ -1827,10 +1827,10 @@ def _solve_flash_attention_contracts(
         notes.append(
             f"Register budget exceeded: est {est_regs} regs/thread > max_regs_per_thread={max_regs_per_thread} (spill risk=high)."
         )
-    if device.arch in ("sm90", "sm100", "sm120"):
-        notes.append(
-            f"{device.arch} warp specialization: {num_stages}-stage double-buffered TMA async K/V pipeline + WGMMA/TCGen05 overlap with SFU exp2."
-        )
+    if device.arch in ("sm90", "sm100", "sm120", "sm80", "sm86", "sm89", "cdna3", "cdna4"):
+        from .arch_specs import recommend_async_pipeline_note
+
+        notes.append(recommend_async_pipeline_note(device, num_stages, op_family="attention"))
 
     title_mode = "FlashDecoding (Split-KV Online-Softmax)" if is_flash_decoding else "FlashAttention (Online-Softmax SRAM Tile)"
     if fused_modifiers:
@@ -2187,8 +2187,11 @@ def _solve_2d_sram_tile(
     # DAG longest-path halo radius
     _, _, halo_r, _, _, _, _, _ = _dag_spatial_tile_extent(group_nodes, roles, 16, 16)
 
+    from .arch_specs import compute_sm_occupancy
+    from .schedule_solver import solve_2d_tile_pareto
+
     smem_limit_b = float(device.smem_per_sm_kb) * 1024.0
-    smem_target_b = smem_limit_b * 0.85
+    smem_cta_limit_b = float(device.max_smem_per_cta_kb) * 1024.0
     # Active ping-pong buffers in SMEM (state + readout + stencil halo scratch)
     n_bufs = 3 if halo_r >= 2 else 2
     best_th, best_tw, best_ct, best_smem_b = 16, 16, 16, 0.0
@@ -2198,59 +2201,12 @@ def _solve_2d_sram_tile(
     best_need_w: dict[int, int] = {}
     best_cum_sh: dict[int, int] = {}
     best_cum_sw: dict[int, int] = {}
+    pareto_alts: list[dict[str, Any]] = []
+    pareto_rejected: list[dict[str, Any]] = []
+    chosen_threads = 256
     infeasible = False
 
-    if has_spatial_2d and has_4d_nchw:
-        for cap_b in (smem_target_b, smem_limit_b):
-            for th, tw in ((32, 32), (32, 16), (16, 16), (16, 8), (8, 8)):
-                th_e = min(h_max, th)
-                tw_e = min(w_max, tw)
-                req_h, req_w, _, h_ratio, nh_m, nw_m, csh_m, csw_m = _dag_spatial_tile_extent(
-                    group_nodes, roles, th_e, tw_e
-                )
-                for ct in (64, 32, 16, 8):
-                    ct_e = min(c_max, ct)
-                    need = float(n_bufs * req_h * req_w * ct_e) * b_elem
-                    if need <= cap_b:
-                        best_th, best_tw, best_ct, best_smem_b = th_e, tw_e, ct_e, need
-                        best_in_h, best_in_w = req_h, req_w
-                        best_halo_ratio = h_ratio
-                        best_need_h, best_need_w, best_cum_sh, best_cum_sw = nh_m, nw_m, csh_m, csw_m
-                        break
-                if best_smem_b > 0.0:
-                    break
-            if best_smem_b > 0.0:
-                break
-        if best_smem_b == 0.0:
-            best_th, best_tw, best_ct = min(h_max, 8), min(w_max, 8), min(c_max, 8)
-            best_in_h, best_in_w, _, best_halo_ratio, best_need_h, best_need_w, best_cum_sh, best_cum_sw = (
-                _dag_spatial_tile_extent(group_nodes, roles, best_th, best_tw)
-            )
-            best_smem_b = float(n_bufs * best_in_h * best_in_w * best_ct) * b_elem
-            if best_smem_b > smem_limit_b:
-                infeasible = True
-        halo_factor = best_halo_ratio
-        # Charge repeated halo arithmetic ONLY to upstream ops whose outputs are actually recomputed in the halo!
-        w_fused_eff = 0.0
-        for nd in group_nodes:
-            nh_v = best_need_h.get(nd.id, best_th)
-            nw_v = best_need_w.get(nd.id, best_tw)
-            csh_v = best_cum_sh.get(nd.id, 1)
-            csw_v = best_cum_sw.get(nd.id, 1)
-            nd_ratio = max(1.0, float(nh_v * nw_v) / float(max(1, best_th * csh_v * best_tw * csw_v)))
-            w_fused_eff += float(nd.W_fwd) * nd_ratio
-    else:
-        best_th, best_tw, best_ct = 1, 1, min(256, max(1, c_max)) if has_4d_nchw else 256
-        best_in_h, best_in_w = 1, 1
-        best_smem_b = float(best_ct * n_bufs * 4) * b_elem
-        if best_smem_b > smem_limit_b:
-            infeasible = True
-        halo_factor = 1.0
-        w_fused_eff = float(sum(nd.W_fwd for nd in group_nodes))
-
-    # Register pressure estimation:
-    # Only claim rolled-loop O(1) register reuse when all stencils share the EXACT same weight tensor
-    # (`param_root_ids`) AND form a sequential chain (not parallel branches!).
+    # Precompute rolled-loop register estimator before Pareto tile search
     stencil_nodes = [n for n in group_nodes if roles[n.id][0] == "spatial_stencil"]
     stencil_sigs = [
         (
@@ -2275,25 +2231,85 @@ def _solve_2d_sram_tile(
     single_r = max(1, roles[stencil_nodes[0].id][1]) if stencil_nodes else 1
     is_sequential_chain = bool(all_weight_shared and halo_r >= n_stencils_tot * single_r)
     rolled_steps = n_stencils_tot if is_sequential_chain else 1
-
     eff_body_ops = (len(group_nodes) // rolled_steps + 2) if rolled_steps >= 2 else len(group_nodes)
     eff_stencils = 1 if rolled_steps >= 2 else n_stencils_tot
     n_norms = sum(1 for n in group_nodes if roles[n.id][0] == "norm")
     eff_norms = min(n_norms, 2) if rolled_steps >= 2 else n_norms
-    est_regs = min(255, 24 + eff_body_ops * 5 + eff_stencils * 14 + eff_norms * 8 + halo_r * 5)
 
-    threads = 256
-    max_warps_sm = float(_max_warps_per_sm(device))
-    reg_words = int(float(device.regfile_per_sm_kb) * 1024.0 / 4.0)
-    max_ctas_reg = reg_words // max(1, est_regs * threads)
-    max_ctas_smem = int(smem_limit_b // max(1.0, best_smem_b))
-    resident_ctas = min(max_ctas_reg, max_ctas_smem)
-    if resident_ctas <= 0:
+    def _est_raw_regs(hr: int) -> int:
+        return min(255, 24 + eff_body_ops * 5 + eff_stencils * 14 + eff_norms * 8 + hr * 5)
+
+    batch_est = 1
+    for n in sink_nodes:
+        osh = n.attrs.get("out_shape", ())
+        if len(osh) == 4 and int(osh[0]) > 0:
+            batch_est = max(batch_est, int(osh[0]))
+
+    if has_spatial_2d and has_4d_nchw:
+        def _extent_with_work(th_e: int, tw_e: int) -> tuple[Any, ...]:
+            req_h, req_w, hr_v, h_ratio, nh_m, nw_m, csh_m, csw_m = _dag_spatial_tile_extent(
+                group_nodes, roles, th_e, tw_e
+            )
+            w_eff = 0.0
+            for nd in group_nodes:
+                nh_v = nh_m.get(nd.id, th_e)
+                nw_v = nw_m.get(nd.id, tw_e)
+                csh_v = csh_m.get(nd.id, 1)
+                csw_v = csw_m.get(nd.id, 1)
+                nd_ratio = max(1.0, float(nh_v * nw_v) / float(max(1, th_e * csh_v * tw_e * csw_v)))
+                w_eff += float(nd.W_fwd) * nd_ratio
+            return req_h, req_w, hr_v, h_ratio, nh_m, nw_m, csh_m, csw_m, w_eff
+
+        pareto = solve_2d_tile_pareto(
+            h_max=h_max,
+            w_max=w_max,
+            c_max=c_max,
+            batch_size=batch_est,
+            n_bufs=n_bufs,
+            b_elem=b_elem,
+            est_regs_fn=_est_raw_regs,
+            extent_fn=_extent_with_work,
+            device=device,
+            max_regs_per_thread=max_regs_per_thread,
+        )
+        pareto_alts = pareto["alternatives"]
+        pareto_rejected = pareto["rejected"]
+        if pareto["feasible"] and pareto["best"] is not None:
+            b_row = pareto["best"]
+            best_th, best_tw, best_ct = int(b_row["tile_h"]), int(b_row["tile_w"]), int(b_row["tile_c"])
+            best_in_h, best_in_w = int(b_row["req_in_h"]), int(b_row["req_in_w"])
+            best_halo_ratio = float(b_row["halo_ratio"])
+            best_need_h, best_need_w = b_row["nh_m"], b_row["nw_m"]
+            best_cum_sh, best_cum_sw = b_row["csh_m"], b_row["csw_m"]
+            best_smem_b = float(b_row["smem_b"])
+            w_fused_eff = float(b_row["w_eff"])
+            chosen_threads = int(b_row["threads"])
+        else:
+            best_th, best_tw, best_ct = min(h_max, 8), min(w_max, 8), min(c_max, 8)
+            best_in_h, best_in_w, _, best_halo_ratio, best_need_h, best_need_w, best_cum_sh, best_cum_sw, w_fused_eff = (
+                _extent_with_work(best_th, best_tw)
+            )
+            best_smem_b = float(n_bufs * best_in_h * best_in_w * best_ct) * b_elem
+            if best_smem_b > smem_cta_limit_b:
+                infeasible = True
+        halo_factor = best_halo_ratio
+    else:
+        best_th, best_tw, best_ct = 1, 1, min(256, max(1, c_max)) if has_4d_nchw else 256
+        best_in_h, best_in_w = 1, 1
+        best_smem_b = float(best_ct * n_bufs * 4) * b_elem
+        if best_smem_b > smem_cta_limit_b:
+            infeasible = True
+        halo_factor = 1.0
+        w_fused_eff = float(sum(nd.W_fwd for nd in group_nodes))
+
+    raw_est_regs = _est_raw_regs(halo_r)
+    occ_rep = compute_sm_occupancy(raw_est_regs, chosen_threads, best_smem_b, device)
+    est_regs = int(occ_rep["quantized_regs_per_thread"])
+    if occ_rep["infeasible"] or best_smem_b > smem_limit_b:
         infeasible = True
         est_occ = 0.0
     else:
-        active_warps = resident_ctas * (threads // 32)
-        est_occ = min(100.0, 100.0 * float(active_warps) / max_warps_sm)
+        est_occ = float(occ_rep["occupancy_pct"]) if occ_rep["occupancy_pct"] is not None else 50.0
 
     spill_risk = "high" if (est_regs >= 160 or est_regs > int(max_regs_per_thread)) else ("medium" if est_regs >= 112 else "low")
 
@@ -2302,6 +2318,7 @@ def _solve_2d_sram_tile(
         "tile_h": best_th,
         "tile_w": best_tw,
         "tile_c": best_ct,
+        "num_warps": chosen_threads // 32,
         "req_in_h": best_in_h,
         "req_in_w": best_in_w,
         "halo_radius": halo_r,
@@ -2311,8 +2328,12 @@ def _solve_2d_sram_tile(
         "est_smem_kb": round(best_smem_b / 1024.0, 2),
         "est_regs_per_thread": est_regs,
         "est_occupancy_pct": round(est_occ, 1),
+        "occupancy_limiter": occ_rep["limiting_resource"],
+        "next_reg_cliff_down": occ_rep["next_reg_cliff_down"],
         "register_spill_risk": spill_risk,
         "infeasible": infeasible,
+        "alternative_tiles": pareto_alts,
+        "rejected_tiles": pareto_rejected,
     }
 
 
@@ -8421,15 +8442,13 @@ def plan_fusion_blueprint(
             t_u = max(w_tot / f_tc, hbm_unfused / bw, float(len(knodes)) * tau_g) * 1e6
             t_f = max(w_tot / f_tc, hbm_fused / bw, tau_g) * 1e6
             cublas_regs = 64
+            cublas_smem_kb = 0.0
+            cublas_occ_pct = 50.0
             cublas_notes = [
                 f"Concatenate {len(knodes)} sibling projections sharing exact input view into one combined cuBLAS GEMM."
                 if len(knodes) >= 2
                 else "Keep dense 1x1 / GEMM / Conv on cuBLAS/cuDNN Tensor Cores; fuse only adjacent bias/epilogue."
             ]
-            if cublas_regs > int(max_regs_per_thread):
-                cublas_notes.append(
-                    f"Register budget exceeded: est {cublas_regs} regs/thread > max_regs_per_thread={max_regs_per_thread} (spill risk=high)."
-                )
             cublas_tile_cfg: dict[str, Any] = {
                 "backend": "cuBLAS/CUTLASS Tensor Core",
                 "horizontal_fused_projections": len(knodes),
@@ -8437,6 +8456,68 @@ def plan_fusion_blueprint(
             cublas_k = _extract_contract_reduction_len(knodes)
             if cublas_k is not None:
                 cublas_tile_cfg["K"] = cublas_k
+
+            # Solve real hardware-grounded GEMM schedule `(BM, BN, BK, warps, stages, split_k, group_m, swizzle)`
+            gemm_m = int(nd0.attrs.get("m", 0) or 0)
+            gemm_k = int(nd0.attrs.get("k", 0) or 0)
+            gemm_n = sum(int(s.attrs.get("n", 0) or 0) for s in knodes)
+            gemm_b = int(nd0.attrs.get("batch", 1) or 1)
+            if (
+                gemm_m <= 0
+                and nd0.kind == "conv"
+                and not nd0.attrs.get("is_depthwise", False)
+                and int(nd0.attrs.get("groups", 1) or 1) == 1
+                and all(k_c in nd0.attrs for k_c in ("batch", "h_out", "w_out", "c_out", "c_in"))
+            ):
+                gemm_b = 1
+                gemm_m = int(nd0.attrs["batch"]) * int(nd0.attrs["h_out"]) * int(nd0.attrs["w_out"])
+                gemm_n = sum(int(s.attrs.get("c_out", 0) or 0) for s in knodes)
+                gemm_k = int(nd0.attrs["c_in"]) * int(nd0.attrs.get("kh", 1)) * int(nd0.attrs.get("kw", 1))
+            if gemm_m > 0 and gemm_n > 0 and gemm_k > 0:
+                from .schedule_solver import solve_gemm_schedule
+
+                gs = solve_gemm_schedule(
+                    gemm_m, gemm_n, gemm_k,
+                    batch=gemm_b, dtype=dtype, device=device, top_k=2,
+                    target_name=lbl_short, max_regs_per_thread=int(max_regs_per_thread),
+                )
+                best_gs = gs.get("best_schedule")
+                if best_gs is not None:
+                    cublas_regs = int(best_gs["est_regs_per_thread"])
+                    cublas_smem_kb = float(best_gs["staged_smem_kb"])
+                    cublas_occ_pct = float(best_gs["occupancy_pct"])
+                    cublas_tile_cfg.update(
+                        {
+                            "M": gemm_m,
+                            "N": gemm_n,
+                            "K": gemm_k,
+                            "BLOCK_M": best_gs["BLOCK_M"],
+                            "BLOCK_N": best_gs["BLOCK_N"],
+                            "BLOCK_K": best_gs["BLOCK_K"],
+                            "num_warps": best_gs["num_warps"],
+                            "num_stages": best_gs["num_stages"],
+                            "split_k": best_gs["split_k"],
+                            "group_m": best_gs["group_m"],
+                            "schedule_kind": best_gs["schedule_kind"],
+                            "mma_instruction": best_gs["mma_instruction"],
+                            "smem_swizzle": best_gs["smem_swizzle"],
+                            "ctas": best_gs["cta_count"],
+                            "wave_efficiency": best_gs["wave_efficiency"],
+                            "littles_law_hiding_ratio": best_gs["littles_law_hiding_ratio"],
+                        }
+                    )
+                    cublas_notes.append(
+                        f"Solved candidate schedule [{best_gs['schedule_kind']}]: "
+                        f"tile {best_gs['BLOCK_M']}x{best_gs['BLOCK_N']}x{best_gs['BLOCK_K']}, "
+                        f"warps={best_gs['num_warps']}, stages={best_gs['num_stages']}, "
+                        f"split_k={best_gs['split_k']}, GROUP_M={best_gs['group_m']} "
+                        f"({best_gs['cta_count']} CTAs, wave={best_gs['wave_efficiency']*100:.1f}%, "
+                        f"SMEM={cublas_smem_kb:.1f} KiB, {best_gs['smem_swizzle']})."
+                    )
+            if cublas_regs > int(max_regs_per_thread):
+                cublas_notes.append(
+                    f"Register budget exceeded: est {cublas_regs} regs/thread > max_regs_per_thread={max_regs_per_thread} (spill risk=high)."
+                )
             contracts.append(
                 KernelContract(
                     kernel_id=kid,
@@ -8447,10 +8528,10 @@ def plan_fusion_blueprint(
                     inputs=list(dict.fromkeys(ext_in_labels))[:8],
                     outputs=list(dict.fromkeys(ext_out_labels)),
                     tile_config=cublas_tile_cfg,
-                    est_smem_kb=0.0,
+                    est_smem_kb=cublas_smem_kb,
                     smem_limit_kb=float(device.smem_per_sm_kb),
                     est_regs_per_thread=cublas_regs,
-                    est_occupancy_pct=50.0,
+                    est_occupancy_pct=cublas_occ_pct,
                     register_spill_risk="high" if cublas_regs > int(max_regs_per_thread) else "low",
                     infeasible=False,
                     hbm_bytes_unfused=hbm_unfused,

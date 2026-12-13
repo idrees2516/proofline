@@ -118,6 +118,19 @@ class GPU:
     def l2_bytes(self) -> float:
         return float(self.sram_bytes)
 
+    @property
+    def max_smem_per_cta_kb(self) -> float:
+        """Maximum opt-in shared memory per single thread block / CTA in KiB."""
+        a = str(self.arch).lower()
+        sm_kb = float(self.smem_per_sm_kb)
+        if a in ("sm86", "sm89", "sm120", "sm120a"):
+            return min(sm_kb, 99.0)
+        if a == "sm80":
+            return min(sm_kb, 163.0)
+        if a in ("sm90", "sm90a", "sm100", "sm100a", "sm103"):
+            return min(sm_kb, 227.0)
+        return sm_kb
+
     def sfu_flops(self) -> float:
         """Return Special Function Unit (exp/rsqrt/sin/cos/tanh) peak FLOP/s."""
         if self.F_sfu is not None:
@@ -211,10 +224,10 @@ GPU_PRESETS = {
     ),
     "l4": GPU(
         "L4", 121.0e12, 300e9, 10.0e-6, F_fp32=30.3e12,
-        tau_graph=1.20e-6, tau_eager=10.0e-6, sram_bytes=48e6, sm_sram_bytes=128 * 1024.0,
+        tau_graph=1.20e-6, tau_eager=10.0e-6, sram_bytes=48e6, sm_sram_bytes=100 * 1024.0,
         F_tf32=60.5e12, F_fp8=242.5e12, F_int8=242.5e12, F_fp4=242.5e12,
         sparse_24_multiplier=2.0, l2_bw_gbs=1800.0,
-        arch="sm89", sm_count=58, smem_per_sm_kb=128.0, regfile_per_sm_kb=256.0,
+        arch="sm89", sm_count=58, smem_per_sm_kb=100.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=1,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
         vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0, hourly_usd=0.70,
@@ -241,60 +254,60 @@ GPU_PRESETS = {
     ),
     "rtx4090": GPU(
         "RTX4090", 165.2e12, 1008e9, 10.0e-6, F_fp32=82.6e12,
-        tau_graph=1.00e-6, tau_eager=10.0e-6, sram_bytes=72e6, sm_sram_bytes=128 * 1024.0,
+        tau_graph=1.00e-6, tau_eager=10.0e-6, sram_bytes=72e6, sm_sram_bytes=100 * 1024.0,
         F_tf32=82.6e12, F_fp8=330.3e12, F_int8=330.3e12, F_fp4=330.3e12,
         sparse_24_multiplier=2.0, l2_bw_gbs=4500.0,
-        arch="sm89", sm_count=128, smem_per_sm_kb=128.0, regfile_per_sm_kb=256.0,
+        arch="sm89", sm_count=128, smem_per_sm_kb=100.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=1,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
         vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0, hourly_usd=0.35,
     ),
     "rtx4090d": GPU(
         "RTX4090D", 147.8e12, 1008e9, 10.0e-6, F_fp32=73.9e12,
-        tau_graph=1.00e-6, tau_eager=10.0e-6, sram_bytes=72e6, sm_sram_bytes=128 * 1024.0,
+        tau_graph=1.00e-6, tau_eager=10.0e-6, sram_bytes=72e6, sm_sram_bytes=100 * 1024.0,
         F_tf32=73.9e12, F_fp8=295.6e12, F_int8=295.6e12, F_fp4=295.6e12,
         sparse_24_multiplier=2.0, l2_bw_gbs=4300.0,
-        arch="sm89", sm_count=114, smem_per_sm_kb=128.0, regfile_per_sm_kb=256.0,
+        arch="sm89", sm_count=114, smem_per_sm_kb=100.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=1,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
         vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0, hourly_usd=0.32,
     ),
     "rtx5080": GPU(
         "RTX5080", 112.5e12, 960e9, 10.30e-6, F_fp32=56.3e12,
-        tau_graph=0.95e-6, tau_eager=10.30e-6, sram_bytes=64e6, sm_sram_bytes=228 * 1024.0,
+        tau_graph=0.95e-6, tau_eager=10.30e-6, sram_bytes=64e6, sm_sram_bytes=100 * 1024.0,
         F_tf32=56.3e12, F_fp8=225.0e12, F_int8=225.0e12, F_fp4=450.0e12,
         sparse_24_multiplier=2.0, l2_bw_gbs=4200.0,
-        arch="sm120", sm_count=84, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
+        arch="sm120", sm_count=84, smem_per_sm_kb=100.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=4,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
         vram_gb=16.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=0.28,
     ),
     "rtx5090": GPU(
         "RTX5090", 209.5e12, 1792e9, 10.32e-6, F_fp32=104.8e12,
-        tau_graph=0.93e-6, tau_eager=10.32e-6, sram_bytes=96e6, sm_sram_bytes=228 * 1024.0,
+        tau_graph=0.93e-6, tau_eager=10.32e-6, sram_bytes=96e6, sm_sram_bytes=100 * 1024.0,
         F_tf32=104.8e12, F_fp8=419.0e12, F_int8=419.0e12, F_fp4=838.0e12,
         sparse_24_multiplier=2.0, l2_bw_gbs=6500.0,
-        arch="sm120", sm_count=170, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
+        arch="sm120", sm_count=170, smem_per_sm_kb=100.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=4,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
         vram_gb=32.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=0.55,
     ),
     "rtx5090_measured": GPU(
         "RTX5090-measured", 195.7e12, 1508e9, 10.32e-6, F_fp32=95.0e12,
-        tau_graph=0.93e-6, tau_eager=10.32e-6, sram_bytes=96e6, sm_sram_bytes=228 * 1024.0,
+        tau_graph=0.93e-6, tau_eager=10.32e-6, sram_bytes=96e6, sm_sram_bytes=100 * 1024.0,
         F_tf32=95.0e12, F_fp8=391.4e12, F_int8=391.4e12, F_fp4=782.8e12,
         sparse_24_multiplier=2.0, l2_bw_gbs=6000.0,
-        arch="sm120", sm_count=170, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
+        arch="sm120", sm_count=170, smem_per_sm_kb=100.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=4,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
         vram_gb=32.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=0.55,
     ),
     "rtx_pro_6000": GPU(
         "RTX-PRO-6000", 252.0e12, 1792e9, 10.20e-6, F_fp32=126.0e12,
-        tau_graph=0.90e-6, tau_eager=10.20e-6, sram_bytes=128e6, sm_sram_bytes=228 * 1024.0,
+        tau_graph=0.90e-6, tau_eager=10.20e-6, sram_bytes=128e6, sm_sram_bytes=100 * 1024.0,
         F_tf32=126.0e12, F_fp8=504.0e12, F_int8=504.0e12, F_fp4=1008.0e12,
         sparse_24_multiplier=2.0, l2_bw_gbs=7000.0,
-        arch="sm120", sm_count=188, smem_per_sm_kb=228.0, regfile_per_sm_kb=256.0,
+        arch="sm120", sm_count=188, smem_per_sm_kb=100.0, regfile_per_sm_kb=256.0,
         tmem_per_sm_kb=0.0, cluster_max_sms=4,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
         vram_gb=96.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=1.40,

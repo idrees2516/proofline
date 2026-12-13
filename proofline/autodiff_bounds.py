@@ -111,6 +111,80 @@ def _hong_kung_sdpa_io(
     return max(float(compulsory_q), q_fa)
 
 
+def _extract_layout_attrs(
+    in_tensors: Sequence[torch.Tensor],
+    out_tensors: Sequence[torch.Tensor],
+) -> dict[str, Any]:
+    """Extract stride, storage-offset, alignment, and memory-format metadata.
+
+    Missing or unreadable attributes are encoded strictly as `None` (never defaulted to `0` or `True`),
+    and coverage counts (`layout_inputs_total`, `layout_outputs_total`, `layout_truncated`) are recorded.
+    """
+    max_cap = 8
+    in_strides: list[tuple[int, ...] | None] = []
+    in_offsets: list[int | None] = []
+    in_elem_sizes: list[int | None] = []
+    in_contig: list[bool | None] = []
+    in_cl: list[bool | None] = []
+    for t in in_tensors[:max_cap]:
+        try:
+            in_strides.append(tuple(int(s) for s in t.stride()))
+        except Exception:
+            in_strides.append(None)
+        try:
+            in_offsets.append(int(t.storage_offset()))
+        except Exception:
+            in_offsets.append(None)
+        try:
+            in_elem_sizes.append(int(t.element_size()))
+        except Exception:
+            in_elem_sizes.append(None)
+        try:
+            in_contig.append(bool(t.is_contiguous()))
+        except Exception:
+            in_contig.append(None)
+        try:
+            in_cl.append(bool(t.dim() == 4 and t.is_contiguous(memory_format=torch.channels_last)))
+        except Exception:
+            in_cl.append(None)
+
+    out: dict[str, Any] = {
+        "in_strides": tuple(in_strides),
+        "in_storage_offsets": tuple(in_offsets),
+        "in_elem_sizes": tuple(in_elem_sizes),
+        "in_contiguous": tuple(in_contig),
+        "in_channels_last": tuple(in_cl),
+        "layout_inputs_total": len(in_tensors),
+        "layout_inputs_captured": len(in_strides),
+        "layout_outputs_total": len(out_tensors),
+        "layout_outputs_captured": 1 if out_tensors else 0,
+        "layout_truncated": bool(len(in_tensors) > max_cap or len(out_tensors) > 1),
+    }
+    if out_tensors:
+        ot0 = out_tensors[0]
+        try:
+            out["out_strides"] = tuple(int(s) for s in ot0.stride())
+        except Exception:
+            out["out_strides"] = None
+        try:
+            out["out_storage_offset"] = int(ot0.storage_offset())
+        except Exception:
+            out["out_storage_offset"] = None
+        try:
+            out["out_elem_size"] = int(ot0.element_size())
+        except Exception:
+            out["out_elem_size"] = None
+        try:
+            out["out_contiguous"] = bool(ot0.is_contiguous())
+        except Exception:
+            out["out_contiguous"] = None
+        try:
+            out["out_channels_last"] = bool(ot0.dim() == 4 and ot0.is_contiguous(memory_format=torch.channels_last))
+        except Exception:
+            out["out_channels_last"] = None
+    return out
+
+
 class _DAGTraceMeter(TorchDispatchMode):
     """Unified FakeTensor/Meta tracer capturing exact OpNode DAG edges, fused stage traffic,
     per-op counters (`rec`), and byte-range parameter L2 reuse in a single pass."""
@@ -774,6 +848,7 @@ class _DAGTraceMeter(TorchDispatchMode):
         node_attrs["in_shapes"] = tuple(tuple(int(s) for s in t.shape) for t in in_tensors[:4])
         if out_tensors:
             node_attrs["out_shape"] = tuple(int(s) for s in out_tensors[0].shape)
+        node_attrs.update(_extract_layout_attrs(in_tensors, out_tensors))
         if cost.kind == "sdpa":
             node_attrs["q_carries_grad"] = bool(op_cg_eff[0]) if len(op_cg_eff) >= 1 else False
             node_attrs["k_carries_grad"] = bool(op_cg_eff[1]) if len(op_cg_eff) >= 2 else False
@@ -1138,6 +1213,7 @@ class _DAGTraceMeter(TorchDispatchMode):
             node_attrs["is_host_sync"] = True
         if out_tensors:
             node_attrs["out_shape"] = tuple(int(s) for s in out_tensors[0].shape)
+        node_attrs.update(_extract_layout_attrs(in_tensors, out_tensors))
         if any(t.is_complex() for t in in_tensors) or any(t.is_complex() for t in out_tensors):
             node_attrs["is_complex"] = True
 
