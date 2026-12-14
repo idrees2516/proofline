@@ -12775,16 +12775,16 @@ def _inspect_fn_unisolated_and_writes(
                         else:
                             has_other_param_attr_write = True
                             written_other_params.add(recv_param_name)
-                    elif opn == "LOAD_ATTR" and arg in _UNSAFE_SHARED_META_ATTRS:
+                    elif opn in ("LOAD_ATTR", "LOAD_METHOD") and arg in _UNSAFE_SHARED_META_ATTRS:
                         seen[fid_key] = (True, True)
                         return True, True
-                    elif opn == "LOAD_ATTR" and arg in _UNSAFE_GLOBAL_STATE_MUTATOR_ATTRS:
+                    elif opn in ("LOAD_ATTR", "LOAD_METHOD") and arg in _UNSAFE_GLOBAL_STATE_MUTATOR_ATTRS:
                         seen[fid_key] = (True, True)
                         return True, True
-                    elif opn == "LOAD_ATTR" and arg in ("__setattr__", "__delattr__"):
+                    elif opn in ("LOAD_ATTR", "LOAD_METHOD") and arg in ("__setattr__", "__delattr__"):
                         has_attr_write = True
                         has_attr_write_builtin = True
-                    elif opn == "LOAD_ATTR" and arg in ("__class__", "__bases__", "__mro__", "__subclasses__"):
+                    elif opn in ("LOAD_ATTR", "LOAD_METHOD") and arg in ("__class__", "__bases__", "__mro__", "__subclasses__"):
                         has_class_ref = True
                     elif opn == "LOAD_DEREF" and arg == "__class__":
                         prev_is_super = any(
