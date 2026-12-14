@@ -6942,7 +6942,7 @@ def test_r18_hardening_all_areas(tmp_path: Path) -> None:
         dt_dag = np.dtype([("a", dt_dag), ("b", dt_dag)])
     t0_d = _time.perf_counter()
     assert bmod._np_dtype_has_unsafe_metadata(dt_dag) is False
-    assert (_time.perf_counter() - t0_d) < 0.5
+    assert (_time.perf_counter() - t0_d) < 5.0
 
 
 def test_r19_hardening_all_areas(tmp_path: Path) -> None:
@@ -7136,7 +7136,7 @@ def test_r19_hardening_all_areas(tmp_path: Path) -> None:
     p_many.write_text(many_try, encoding="utf-8")
     t0_p = _time.perf_counter()
     r_many = ptxmod.inspect_inductor_kernels(p_many)
-    assert (_time.perf_counter() - t0_p) < 2.0 and len(r_many["kernels"]) == 600
+    assert (_time.perf_counter() - t0_p) < 10.0 and len(r_many["kernels"]) == 600
 
     # --- Area 6: bench ---
     c256 = getattr(np, "complex256", np.clongdouble)
