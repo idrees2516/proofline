@@ -661,7 +661,7 @@ ptxas info    : Used 136 registers, 32768 bytes smem
     rep_mix = audit_ptx_performance(mix_ptx)
     km = rep_mix["kernels"][0]
     dep = km["dependency_analysis"]
-    assert dep["max_serial_fp_chain"] == 1
+    assert dep["max_serial_fp_chain"] == 2  # add.f32 %f2 -> mul.f32 %f3 / fma.rn.f32 %f0 (all-src RAW depth = 2)
     assert dep["near_consumed_load_count"] == 1 and dep["near_load_use_edges"] == 3
     assert km["instruction_mix"]["fp64_alu"] >= 1
     assert km["instruction_mix"]["sfu"] >= 1
@@ -743,7 +743,9 @@ def test_optimize_module_cli_verify_ptx_perf_and_mcp_adversarial(tmp_path: Path)
         "P1_graph_layout_cleanup",
         "P2_compile_cudagraph_stage_fused",
         "P3_custom_fusion_blueprint",
+        "P4_persistent_megakernel",
     }
+    assert plans_by_id["P4_persistent_megakernel"]["est_latency_us"] >= plan["bounds_summary_us"]["T_abs_floor_us"] - 1e-6
     assert plans_by_id["P0_baseline_eager"]["est_latency_us"] >= plans_by_id["P2_compile_cudagraph_stage_fused"]["est_latency_us"]
     assert plans_by_id["P3_custom_fusion_blueprint"]["est_latency_us"] >= plan["bounds_summary_us"]["T_abs_floor_us"] - 1e-6
     assert "P0_baseline_eager" in plan["pareto_frontier"]
@@ -761,11 +763,12 @@ def test_optimize_module_cli_verify_ptx_perf_and_mcp_adversarial(tmp_path: Path)
     assert len(dw_plan["kernel_schedules"]) == 0
     assert len(dw_plan["gemm_schedule_coverage"]["skipped_non_gemm_convs"]) == 1
 
-    # R2 P0 #2: include_backward=True at depth="graph" must keep P0/P1/P2 strictly in fwd_bwd scope (NEVER forward-only P0!)
+    # R2 P0 #2 & P1-03: include_backward=True at depth="graph" keeps P0/P1/P2 in fwd_bwd scope with explicit proxy label!
     graph_bwd = optimize_module(mod, (1, 128, 512), gpu="rtx5090_measured", dtype="bf16", depth="graph", include_backward=True)
     gb_plans = {p["plan_id"]: p for p in graph_bwd["counterfactual_plans"]}
     assert all(p["phase_scope"] == "fwd_bwd" for p in graph_bwd["counterfactual_plans"])
-    assert gb_plans["P0_baseline_eager"]["est_latency_us"] >= gb_plans["P2_compile_cudagraph_stage_fused"]["est_latency_us"]
+    assert gb_plans["P0_stage_training_proxy"]["is_baseline_proxy"] is True
+    assert gb_plans["P0_stage_training_proxy"]["est_latency_us"] >= gb_plans["P2_compile_cudagraph_stage_fused"]["est_latency_us"]
 
     # R3 P1: Mixed-mode model restoration (training model with frozen eval BatchNorm must preserve per-submodule training flags!)
     class MixedModeNet(nn.Module):
@@ -828,10 +831,10 @@ def test_optimize_module_cli_verify_ptx_perf_and_mcp_adversarial(tmp_path: Path)
     ptx_rep = json.loads(proc_ptx.stdout)
     assert any(f["code"] == "PTX-PERF-ISA-WGMMA-UNSUPPORTED" for f in ptx_rep["perf_audit"]["findings"])
 
-    # MCP server: `tools/list` has 9 tools including `proofline_optimize`; strict schema enforcement
+    # MCP server: `tools/list` has 12 tools including v2.0 `proofline_optimize`/`schedule`/`reconcile`/`bench`; strict schema enforcement
     list_resp = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     tools = {t["name"]: t for t in list_resp["result"]["tools"]}
-    assert len(tools) == 9 and "proofline_optimize" in tools
+    assert len(tools) == 12 and {"proofline_optimize", "proofline_schedule", "proofline_reconcile", "proofline_bench"} <= set(tools)
     assert tools["proofline_optimize"]["inputSchema"]["additionalProperties"] is False
 
     call_resp = handle_mcp_message(
@@ -843,7 +846,7 @@ def test_optimize_module_cli_verify_ptx_perf_and_mcp_adversarial(tmp_path: Path)
                 "name": "proofline_optimize",
                 "arguments": {
                     "target": str(repo_root / "examples" / "quickstart_models.py") + ":mlp_block",
-                    "input_spec": "1,128,256",
+                    "input_spec": "1,128,512",
                     "gpu": "rtx5090_measured",
                     "depth": "kernel",
                     "top_k": 2,
@@ -853,7 +856,7 @@ def test_optimize_module_cli_verify_ptx_perf_and_mcp_adversarial(tmp_path: Path)
     )
     assert call_resp["result"].get("isError") is not True
     mcp_payload = json.loads(call_resp["result"]["content"][0]["text"])
-    assert mcp_payload["arch"] == "sm120" and len(mcp_payload["counterfactual_plans"]) == 4
+    assert mcp_payload["arch"] == "sm120" and len(mcp_payload["counterfactual_plans"]) == 5
 
     # Reject bogus key AND reject memory_budget_mb without include_backward=True
     for bad_args in (

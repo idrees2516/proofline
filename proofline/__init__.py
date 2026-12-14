@@ -1,8 +1,8 @@
-"""Proofline: Zero-GPU, formally verified hardware latency lower bounds for PyTorch."""
+"""Proofline: Zero-GPU Roofline profiler & low-level GPU optimization planner for PyTorch."""
 
 from __future__ import annotations
 
-__version__ = "1.9.0"
+__version__ = "2.0.0"
 
 from .advisor import (
     GraphPrescription,
@@ -72,6 +72,14 @@ from .distributed import (
 )
 from .fusion_blueprint import KernelContract, plan_fusion_blueprint
 from .graph_rewrites import RewriteGroup, RewriteVariant, enumerate_rewrite_candidates
+from .hw_evidence import (
+    format_reconciliation_report,
+    inspect_inductor_cache,
+    parse_ncu_csv,
+    parse_sass_dump,
+    reconcile_hardware_evidence,
+)
+from .bench import attach_bench_to_plan, benchmark_pair, format_bench_report, validate_bench_report
 from .latency_bounds import phase_report, print_phase_report, trace_stages
 from .layout_analyzer import (
     analyze_dag_layouts,
@@ -105,6 +113,7 @@ from .llm_moe import (
     scan_gguf_file,
     trace_dynamic_module_bounds,
 )
+from .megakernel import analyze_inter_kernel_boundaries
 from .meter import analyze, compare_models, print_compare
 from .microarch import (
     compare_hardware,
@@ -112,6 +121,11 @@ from .microarch import (
     fuse_stage_dag,
     microarch_report,
     print_hardware_compare,
+)
+from .non_gemm_solvers import (
+    solve_attention_schedule,
+    solve_fused_reduction_schedule,
+    solve_moe_grouped_gemm_schedule,
 )
 from .optimizer import format_optimization_plan, optimize_module
 from .precision import PrecisionSpec, precision_sweep, print_precision_sweep
@@ -130,7 +144,13 @@ from .recurrent_and_gap import (
     profile_live_gap,
     sweep_2d_phase_surface,
 )
-from .reporting import diff_reports, format_diff_markdown, render_html_report
+from .reporting import (
+    diff_reports,
+    format_diff_markdown,
+    render_blueprint_html_report,
+    render_html_report,
+    render_optimize_html_report,
+)
 from .schedule_solver import prove_schedule_z3, solve_2d_tile_pareto, solve_gemm_schedule
 from .training_and_concurrency import (
     ConcurrentWorkloadSpec,
@@ -163,8 +183,23 @@ __all__ = [
     "get_validation_scorecard",
     "format_profile_submission",
     "render_html_report",
+    "render_optimize_html_report",
+    "render_blueprint_html_report",
     "diff_reports",
     "format_diff_markdown",
+    "parse_ncu_csv",
+    "parse_sass_dump",
+    "inspect_inductor_cache",
+    "reconcile_hardware_evidence",
+    "format_reconciliation_report",
+    "benchmark_pair",
+    "validate_bench_report",
+    "attach_bench_to_plan",
+    "format_bench_report",
+    "solve_attention_schedule",
+    "solve_moe_grouped_gemm_schedule",
+    "solve_fused_reduction_schedule",
+    "analyze_inter_kernel_boundaries",
     "KernelContract",
     "plan_fusion_blueprint",
     "deepseek_v3_config",

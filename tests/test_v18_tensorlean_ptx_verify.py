@@ -1816,7 +1816,7 @@ def test_cli_verify_ptx_blueprint_tensorlean_and_live_mcp(tmp_path: Path) -> Non
 
     assert resps[1]["result"]["serverInfo"]["version"] == _read_pyproject_version()
     tools = {t["name"]: t for t in resps[2]["result"]["tools"]}
-    assert len(tools) == 9
+    assert len(tools) == 12
     assert "proofline_verify_ptx" in tools
     assert tools["proofline_verify_ptx"]["inputSchema"]["additionalProperties"] is False
     assert "oneOf" in tools["proofline_verify_ptx"]["inputSchema"]

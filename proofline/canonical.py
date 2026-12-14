@@ -1534,13 +1534,14 @@ def trace_canonical_dag(
     custom_ops: Mapping[Any, CustomOpSpec] | Sequence[CustomOpSpec] | None = None,
     custom_modules: Mapping[Any, CustomModuleSpec] | Sequence[CustomModuleSpec] | None = None,
     decompose_refs: bool = True,
+    eval_mode: bool = True,
 ) -> tuple[ComputeDAG, dict[str, Any]]:
     """Trace an `nn.Module` and canonicalize it into its implementation-invariant optimal ComputeDAG `G*`."""
     g = gpu or GPU_PRESETS["rtx5090_measured"]
     target_dtype = torch_meter._parse_dtype(dtype)
     b_elem = int(max(1, math.ceil(dtype_bytes(target_dtype))))
 
-    m_trace = cast_module_for_meta(model, target_dtype)
+    m_trace = cast_module_for_meta(model, target_dtype, training=(not eval_mode))
     hbm_fast_bytes = max(float(g.sram_bytes), float(g.sm_sram_bytes))
     meter = _CanonicalTraceMeter(sm_sram_bytes=hbm_fast_bytes, b_elem=b_elem, input_requires_grad=input_requires_grad)
     meter.register_params(m_trace)

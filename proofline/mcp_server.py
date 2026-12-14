@@ -11,6 +11,10 @@ Antigravity) without shelling out to fragile CLI text parsing:
   - `proofline_lint_triton`: Pre-GPU static Roofline & SM-wave audit for `@triton.jit` kernels
   - `proofline_blueprint`  : Zero-GPU Roofline kernel fusion partitioner & D2K prompt
   - `proofline_verify_ptx` : Static/symbolic PTX & Triton HB/race/deadlock, Z3, and FP error audit
+  - `proofline_optimize`   : Multi-layer low-level GPU optimization planner (+ non-GEMM & hw reconciliation)
+  - `proofline_schedule`   : Direct discrete kernel schedule solver (Attention/MLA, MoE Grouped GEMM, Fused Reduction, GEMM)
+  - `proofline_reconcile`  : Predicted-vs-Measured/Compiled reconciliation for NCU CSV, SASS, Inductor cache & ptxas logs
+  - `proofline_bench`      : Optional interleaved paired benchmark + FP32 numerical parity & 95% CI gate
 """
 
 from __future__ import annotations
@@ -40,14 +44,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "target": {"type": "string", "description": "Model spec, LLM preset, config.json, .gguf, or .onnx path"},
                 "input_spec": {"type": "string", "description": "PyTorch input spec e.g. '1,256,512' or '1,512:long'"},
-                "gpu": {"type": "string", "default": "rtx5090_measured", "description": "GPU preset (e.g. 'h200', '4xh100', 'rtx5090_measured') or profile .json"},
+                "gpu": {"type": "string", "default": "rtx5090_measured", "description": "Single GPU preset (e.g. 'h200', 'rtx5090_measured') or profile .json"},
                 "dtype": {"type": "string", "default": "bf16"},
-                "prompt_len": {"type": "integer", "default": 4096},
-                "gen_len": {"type": "integer", "default": 256},
+                "prompt_len": {"type": "integer", "minimum": 1, "default": 4096},
+                "gen_len": {"type": "integer", "minimum": 1, "default": 256},
                 "quant": {"type": "string", "default": "w4a16"},
                 "formal_z3": {"type": "boolean", "default": False},
             },
             "required": ["target"],
+            "additionalProperties": False,
         },
     },
     {
@@ -62,14 +67,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "target": {"type": "string", "description": "LLM preset (e.g. 'deepseek-v3', 'llama3-70b'), HF config.json, or .gguf"},
                 "gpu": {"type": "string", "default": "rtx5090_measured", "description": "Single or Nx multi-GPU spec like '8xh200' or '2xrtx5090_measured'"},
                 "compare_gpus": {"type": "array", "items": {"type": "string"}, "description": "Optional list of GPU/cluster specs to rank by $/1M tok"},
-                "prompt_len": {"type": "integer", "default": 4096},
-                "gen_len": {"type": "integer", "default": 512},
+                "prompt_len": {"type": "integer", "minimum": 1, "default": 4096},
+                "gen_len": {"type": "integer", "minimum": 1, "default": 512},
                 "quant": {"type": "string", "default": "w4a16"},
-                "ttft_slo_ms": {"type": "number", "default": 1000.0},
-                "tpot_slo_ms": {"type": "number", "default": 50.0},
-                "prefix_cache_hit_rate": {"type": "number", "default": 0.0},
+                "ttft_slo_ms": {"type": "number", "exclusiveMinimum": 0.0, "default": 1000.0},
+                "tpot_slo_ms": {"type": "number", "exclusiveMinimum": 0.0, "default": 50.0},
+                "prefix_cache_hit_rate": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0},
             },
             "required": ["target"],
+            "additionalProperties": False,
         },
     },
     {
@@ -87,6 +93,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "max_regression_pct": {"type": "number"},
             },
             "required": ["target_a", "target_b"],
+            "additionalProperties": False,
         },
     },
     {
@@ -131,15 +138,20 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "mode": {"type": "string", "enum": ["train_saturate", "lora", "grpo", "recommend_parallel"], "default": "lora"},
                 "target": {"type": "string"},
-                "input_spec": {"type": "string"},
+                "input_spec": {"type": "string", "description": "Required for PyTorch module targets (e.g. '4,128,512')"},
                 "gpu": {"type": "string", "default": "rtx5090_measured"},
                 "dtype": {"type": "string", "default": "bf16"},
-                "base_quant": {"type": "string", "default": "nf4"},
-                "lora_rank": {"type": "integer", "default": 16},
-                "world_size": {"type": "integer", "default": 4},
-                "group_size": {"type": "integer", "default": 8},
+                "base_quant": {"type": "string", "description": "Base weight quant for mode='lora' (default 'nf4') or rollout quant for mode='grpo' (default dtype)"},
+                "lora_rank": {"type": "integer", "minimum": 0, "description": "LoRA rank (>=1 for mode='lora' default 16; >=0 for mode='grpo' default 0)"},
+                "world_size": {"type": "integer", "minimum": 1, "description": "Cluster GPU count (only mode='grpo' or 'recommend_parallel')"},
+                "group_size": {"type": "integer", "default": 8, "minimum": 1, "description": "GRPO group size (only mode='grpo')"},
+                "batch_size": {"type": "integer", "minimum": 1, "description": "Batch size / prompts_per_batch (only mode='lora' or 'grpo', default 4)"},
+                "seq_len": {"type": "integer", "minimum": 1, "description": "Sequence length (only mode='lora' default 2048, or mode='grpo' >=2 splitting prompt/gen)"},
+                "prompt_len": {"type": "integer", "minimum": 1, "description": "Prompt length (only mode='grpo', default 512)"},
+                "gen_len": {"type": "integer", "minimum": 1, "description": "Generation length (only mode='grpo', default 512)"},
             },
             "required": ["target"],
+            "additionalProperties": False,
         },
     },
     {
@@ -149,12 +161,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "'file.py:kernel_fn' or 'module:kernel_fn'"},
-                "grid": {"type": "array", "items": {"type": "integer"}, "default": [128]},
-                "block_sizes": {"type": "object"},
+                "grid": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}, "default": [128]},
+                "block_sizes": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
                 "gpu": {"type": "string", "default": "rtx5090_measured"},
                 "dtype": {"type": "string", "default": "bf16"},
             },
             "required": ["target"],
+            "additionalProperties": False,
         },
     },
     {
@@ -172,7 +185,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "input_spec": {"type": "string", "description": "Input shape/spec e.g. '2,64,128,128' or '1,1024,512'"},
                 "gpu": {"type": "string", "default": "rtx5090_measured"},
                 "dtype": {"type": "string", "default": "bf16"},
-                "eval_mode": {"type": "boolean", "default": True},
+                "eval_mode": {"type": "boolean", "description": "Evaluate in inference mode (defaults to false when include_backward=true, else true)"},
                 "include_backward": {"type": "boolean", "default": False},
                 "recompute_policy": {
                     "type": "string",
@@ -180,7 +193,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "description": "Allowed only when include_backward=true (defaults to 'auto')",
                 },
                 "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
-                "max_regs_per_thread": {"type": "integer", "default": 128, "minimum": 1},
+                "max_regs_per_thread": {"type": "integer", "default": 128, "minimum": 1, "maximum": 255},
                 "max_halo_radius": {"type": "integer", "minimum": 0},
                 "emit_tensorlean": {"type": "boolean", "default": False},
             },
@@ -255,6 +268,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "ptxas_log": {"type": "string"},
                 "inductor_code": {"type": "string"},
                 "trace_json": {"type": "string"},
+                "ncu_csv": {"type": "string", "description": "Optional Nsight Compute CSV path or raw text for MEASURED counter reconciliation"},
+                "sass_dump": {"type": "string", "description": "Optional cuobjdump/nvdisasm SASS path or raw text"},
+                "inductor_cache": {"type": "string", "description": "Optional TorchInductor / .triton/cache directory path"},
+                "target_kernel_name": {"type": "string", "description": "Optional kernel name to bind identity in NCU/SASS reconciliation"},
             },
             "required": ["target", "input_spec"],
             "if": {
@@ -267,62 +284,268 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "proofline_schedule",
+        "description": (
+            "Direct zero-GPU discrete kernel schedule solver for Attention (FlashAttention/GQA/MLA/Paged-KV/split-KV), "
+            "MoE Grouped GEMM (routing skew & persistent vs padded vs looped), Row-wise Fused Reductions "
+            "(RMSNorm/LayerNorm/Softmax/CrossEntropy/RoPE crossover), or Dense GEMM."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "family": {"const": "attention"},
+                        "gpu": {"type": "string", "default": "rtx5090_measured"},
+                        "dtype": {"type": "string", "default": "bf16"},
+                        "kv_dtype": {"type": "string"},
+                        "top_k": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
+                        "max_regs_per_thread": {"type": "integer", "default": 255, "minimum": 1, "maximum": 255},
+                        "batch": {"type": "integer", "minimum": 1},
+                        "num_q_heads": {"type": "integer", "minimum": 1},
+                        "num_kv_heads": {"type": "integer", "minimum": 1},
+                        "q_len": {"type": "integer", "minimum": 1},
+                        "kv_len": {"type": "integer", "minimum": 1},
+                        "head_dim": {"type": "integer", "minimum": 1},
+                        "v_head_dim": {"type": "integer", "minimum": 1},
+                        "causal": {"type": "boolean", "default": True},
+                        "mla_kv_lora_rank": {"type": "integer", "minimum": 1},
+                        "mla_rope_dim": {"type": "integer", "minimum": 1},
+                        "paged_kv_block_size": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["family"],
+                    "additionalProperties": False,
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "family": {"const": "moe"},
+                        "gpu": {"type": "string", "default": "rtx5090_measured"},
+                        "dtype": {"type": "string", "default": "bf16"},
+                        "weight_dtype": {"type": "string"},
+                        "top_k": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
+                        "max_regs_per_thread": {"type": "integer", "default": 255, "minimum": 1, "maximum": 255},
+                        "num_experts": {"type": "integer", "minimum": 1},
+                        "total_tokens": {"type": "integer", "minimum": 1},
+                        "top_k_experts": {"type": "integer", "minimum": 1},
+                        "hidden_dim": {"type": "integer", "minimum": 1},
+                        "ffn_dim": {"type": "integer", "minimum": 1},
+                        "routing_counts": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+                        "skew_factor": {"type": "number", "minimum": 1.0},
+                        "gated_mlp": {"type": "boolean", "default": True},
+                    },
+                    "required": ["family"],
+                    "additionalProperties": False,
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "family": {"const": "reduction"},
+                        "gpu": {"type": "string", "default": "rtx5090_measured"},
+                        "dtype": {"type": "string", "default": "bf16"},
+                        "top_k": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
+                        "max_regs_per_thread": {"type": "integer", "default": 255, "minimum": 1, "maximum": 255},
+                        "op_kind": {"type": "string", "enum": ["rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm_residual_rope"]},
+                        "num_rows": {"type": "integer", "minimum": 1},
+                        "hidden_dim": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["family"],
+                    "additionalProperties": False,
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "family": {"const": "gemm"},
+                        "gpu": {"type": "string", "default": "rtx5090_measured"},
+                        "dtype": {"type": "string", "default": "bf16"},
+                        "top_k": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
+                        "max_regs_per_thread": {"type": "integer", "default": 255, "minimum": 1, "maximum": 255},
+                        "batch": {"type": "integer", "minimum": 1},
+                        "m": {"type": "integer", "minimum": 1},
+                        "n": {"type": "integer", "minimum": 1},
+                        "k": {"type": "integer", "minimum": 1},
+                        "use_z3": {"type": "boolean", "default": False},
+                    },
+                    "required": ["family"],
+                    "additionalProperties": False,
+                },
+            ],
+        },
+    },
+    {
+        "name": "proofline_reconcile",
+        "description": (
+            "Reconcile Proofline's static/estimated optimization predictions against real Nsight Compute (`ncu --csv`), "
+            "SASS disassembly (`cuobjdump --dump-sass`), TorchInductor/Triton cache artifacts, or `ptxas --verbose` logs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Optional PyTorch module spec to generate predictions for reconciliation"},
+                "input_spec": {"type": "string", "description": "Required when target is provided"},
+                "gpu": {"type": "string", "default": "rtx5090_measured"},
+                "dtype": {"type": "string", "default": "bf16"},
+                "ncu_csv": {"type": "string", "description": "Path or raw text of Nsight Compute CSV"},
+                "sass_dump": {"type": "string", "description": "Path or raw text of cuobjdump/nvdisasm SASS"},
+                "inductor_cache": {"type": "string", "description": "Directory path for TorchInductor debug or .triton/cache"},
+                "ptxas_log": {"type": "string", "description": "Path or raw text of ptxas --verbose output"},
+                "target_kernel_name": {"type": "string", "description": "Optional kernel name to bind identity in NCU/SASS dumps"},
+            },
+            "anyOf": [
+                {"required": ["ncu_csv"]},
+                {"required": ["sass_dump"]},
+                {"required": ["inductor_cache"]},
+                {"required": ["ptxas_log"]},
+            ],
+            "dependentRequired": {
+                "target": ["input_spec"],
+                "input_spec": ["target"],
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "proofline_bench",
+        "description": (
+            "Optional paired idle-GPU (or CPU) benchmark with L2 flush, interleaved A/B-B/A 95% bootstrap CI, "
+            "and FP32 numerical parity gate turning UNMEASURED speedups into MEASURED evidence."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "baseline": {"type": "string", "description": "Baseline PyTorch spec ('file.py:Class(k=v)')"},
+                "candidate": {"type": "string", "description": "Candidate PyTorch spec ('file.py:Class(k=v)')"},
+                "input_spec": {"type": "string", "description": "Input shape/spec e.g. '1,256,512'"},
+                "dtype": {"type": "string", "default": "bf16"},
+                "backend": {"type": "string", "enum": ["cuda", "cpu", "mps"]},
+                "warmup": {"type": "integer", "default": 8, "minimum": 0},
+                "iters": {"type": "integer", "default": 30, "minimum": 1},
+                "flush_l2": {"type": "boolean", "default": True},
+                "allow_shared_gpu": {"type": "boolean", "default": False},
+                "check_parity": {"type": "boolean", "default": True},
+                "rtol": {"type": "number", "minimum": 0.0},
+                "atol": {"type": "number", "minimum": 0.0},
+                "seed": {"type": "integer", "default": 0, "minimum": 0, "maximum": 9223372036854775807},
+                "max_regression_pct": {"type": "number"},
+            },
+            "required": ["baseline", "candidate", "input_spec"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
-def _is_llm_target(target: str) -> bool:
-    import os
+def _req_nonempty_str(args: dict[str, Any], key: str, default: str | None = None) -> str:
+    val = args.get(key, default) if key in args else default
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"'{key}' must be a non-empty string, got {val!r}")
+    return val.strip()
 
-    low = target.strip().lower()
-    if low.endswith((".gguf", ".json")) or (os.path.isdir(target) and os.path.isfile(os.path.join(target, "config.json"))):
-        return True
-    if low in ("qwen3.8-flash-next", "qwen3.5-122b-a10b", "llama3-8b", "llama3-70b", "deepseek-v3"):
-        return True
-    if "=" in target and ":" not in target:
-        return True
-    return False
+
+def _req_strict_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in args:
+        return default
+    val = args[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"'{key}' must be a boolean, got {type(val).__name__}: {val!r}")
+    return val
+
+
+def _req_strict_int(args: dict[str, Any], key: str, default: int, *, min_val: int | None = None, max_val: int | None = None) -> int:
+    val = args[key] if key in args else default
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"'{key}' must be an integer, got {type(val).__name__}: {val!r}")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"'{key}' must be >= {min_val}, got {val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"'{key}' must be <= {max_val}, got {val}")
+    return val
+
+
+def _req_strict_float(args: dict[str, Any], key: str, default: float, *, min_val: float | None = None, max_val: float | None = None) -> float:
+    val = args[key] if key in args else default
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"'{key}' must be a finite number, got {type(val).__name__}: {val!r}")
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f"'{key}' must be finite, got {val!r}")
+    if min_val is not None and fv < min_val:
+        raise ValueError(f"'{key}' must be >= {min_val}, got {fv}")
+    if max_val is not None and fv > max_val:
+        raise ValueError(f"'{key}' must be <= {max_val}, got {fv}")
+    return fv
+
+
+def _is_llm_target(target: str) -> bool:
+    from .subcommands import _is_llm_like
+
+    return _is_llm_like(target)
+
+
+def _reject_unknown_keys(args: dict[str, Any], allowed: set[str] | frozenset[str], tool_name: str) -> None:
+    extra = sorted(k for k in args if k not in allowed)
+    if extra:
+        raise ValueError(f"{tool_name} received unsupported argument(s): {extra}")
 
 
 def _run_target_check(args: dict[str, Any]) -> dict[str, Any]:
     from .cli import _instantiate_model, _resolve_llm_config, parse_input_spec
-    from .devices import parse_device_spec
     from .ecosystem import analyze_onnx_file
     from .llm_moe import analyze_gguf_generation, analyze_llm_generation
     from .meter import analyze
+    from .subcommands import _parse_single_gpu_spec
 
-    target = str(args["target"]).strip()
-    gpu, _n_gpu = parse_device_spec(str(args.get("gpu", "rtx5090_measured")))
-    dtype = str(args.get("dtype", "bf16"))
+    _reject_unknown_keys(
+        args,
+        {"target", "input_spec", "gpu", "dtype", "prompt_len", "gen_len", "quant", "formal_z3"},
+        "proofline_check",
+    )
+    target = _req_nonempty_str(args, "target")
+    gpu_spec = _req_nonempty_str(args, "gpu", "rtx5090_measured")
+    gpu = _parse_single_gpu_spec(gpu_spec, command="proofline_check/proofline_diff")
+    dtype = _req_nonempty_str(args, "dtype", "bf16")
+    prompt_len = _req_strict_int(args, "prompt_len", 4096, min_val=1)
+    gen_len = _req_strict_int(args, "gen_len", 256, min_val=1)
+    quant = _req_nonempty_str(args, "quant", "w4a16")
+    formal_z3 = _req_strict_bool(args, "formal_z3", False)
 
     if target.lower().endswith(".onnx"):
+        if formal_z3:
+            raise ValueError("formal_z3=True on proofline_check is only supported for PyTorch module targets, got .onnx")
         rep = analyze_onnx_file(target, gpu=gpu, dtype=dtype)
         rep.pop("dag", None)
         return rep
     if target.lower().endswith(".gguf"):
+        if formal_z3:
+            raise ValueError("formal_z3=True on proofline_check is only supported for PyTorch module targets, got .gguf")
         return analyze_gguf_generation(
             target,
             gpu=gpu,
-            prompt_len=int(args.get("prompt_len", 4096)),
-            gen_len=int(args.get("gen_len", 256)),
+            prompt_len=prompt_len,
+            gen_len=gen_len,
         )
     if _is_llm_target(target):
+        if formal_z3:
+            raise ValueError("formal_z3=True on proofline_check is only supported for PyTorch module targets, got LLM config/preset")
         cfg = _resolve_llm_config(target)
         return analyze_llm_generation(
             cfg,
             gpu=gpu,
-            prompt_len=int(args.get("prompt_len", 4096)),
-            gen_len=int(args.get("gen_len", 256)),
-            quant=str(args.get("quant", "w4a16")),
+            prompt_len=prompt_len,
+            gen_len=gen_len,
+            quant=quant,
         )
 
-    input_spec = args.get("input_spec")
-    if not input_spec:
+    if "input_spec" not in args or args.get("input_spec") is None:
         raise ValueError("input_spec is required for PyTorch module targets (e.g. '1,256,512')")
+    input_spec = _req_nonempty_str(args, "input_spec")
     _lbl, model = _instantiate_model(target, meta_init=True)
-    inp = parse_input_spec(str(input_spec), default_dtype=dtype)
+    inp = parse_input_spec(input_spec, default_dtype=dtype)
     rep = analyze(model, inp, gpu, dtype=dtype, quiet=True)
     out = {k: v for k, v in rep.items() if k not in ("rec", "stages")}
-    if args.get("formal_z3"):
+    if formal_z3:
         from .autodiff_bounds import dag_from_torch_module
         from .formal_prover import prove_lower_bound_z3
 
@@ -339,21 +562,34 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     from .ecosystem import emit_launch_configs, lint_triton_kernel
     from .llm_moe import analyze_moe_offload_placement, analyze_serving_slo, compare_serving_economics, llm_quantization_sweep
     from .reporting import diff_reports, format_diff_markdown
+    from .subcommands import _fit_quantization_sweep, _parse_gpu_spec, _parse_single_gpu_spec
     from .training_and_concurrency import analyze_grpo_step, analyze_lora_training, analyze_training_saturation
 
     if name == "proofline_check":
         return _run_target_check(args)
 
     if name == "proofline_fit":
-        target = str(args["target"]).strip()
-        gpu_spec = str(args.get("gpu", "rtx5090_measured"))
-        gpu, n_gpu = parse_device_spec(gpu_spec)
-        prompt_len = int(args.get("prompt_len", 4096))
-        gen_len = int(args.get("gen_len", 512))
-        quant = str(args.get("quant", "w4a16"))
-        ttft_slo = float(args.get("ttft_slo_ms", 1000.0))
-        tpot_slo = float(args.get("tpot_slo_ms", 50.0))
-        hit = float(args.get("prefix_cache_hit_rate", 0.0))
+        _reject_unknown_keys(
+            args,
+            {"target", "gpu", "compare_gpus", "prompt_len", "gen_len", "quant", "ttft_slo_ms", "tpot_slo_ms", "prefix_cache_hit_rate"},
+            "proofline_fit",
+        )
+        target = _req_nonempty_str(args, "target")
+        gpu_spec = _req_nonempty_str(args, "gpu", "rtx5090_measured")
+        gpu, n_gpu = _parse_gpu_spec(gpu_spec)
+        prompt_len = _req_strict_int(args, "prompt_len", 4096, min_val=1)
+        gen_len = _req_strict_int(args, "gen_len", 512, min_val=1)
+        quant = _req_nonempty_str(args, "quant", "w4a16")
+        ttft_slo = _req_strict_float(args, "ttft_slo_ms", 1000.0, min_val=1e-9)
+        tpot_slo = _req_strict_float(args, "tpot_slo_ms", 50.0, min_val=1e-9)
+        hit = _req_strict_float(args, "prefix_cache_hit_rate", 0.0, min_val=0.0, max_val=1.0)
+        if "compare_gpus" in args:
+            cmp_raw = args["compare_gpus"]
+            if not isinstance(cmp_raw, list) or not all(isinstance(x, str) and x.strip() for x in cmp_raw):
+                raise ValueError("'compare_gpus' must be a list of non-empty GPU spec strings")
+            cmp_list: list[str] | None = [x.strip() for x in cmp_raw]
+        else:
+            cmp_list = None
 
         cfg = _resolve_llm_config(target)
         slo = analyze_serving_slo(
@@ -367,7 +603,16 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             tpot_slo_ms=tpot_slo,
             prefix_cache_hit_rate=hit,
         )
-        sweep = llm_quantization_sweep(cfg, gpu, prompt_len=prompt_len, gen_len=gen_len)
+        sweep, sweep_scope = _fit_quantization_sweep(
+            cfg,
+            gpu,
+            num_gpus=n_gpu,
+            prompt_len=prompt_len,
+            gen_len=gen_len,
+            ttft_slo_ms=ttft_slo,
+            tpot_slo_ms=tpot_slo,
+            prefix_cache_hit_rate=hit,
+        )
         offload = (
             analyze_moe_offload_placement(cfg, gpu, quant=quant, prompt_len=prompt_len, gen_len=gen_len)
             if (cfg.is_moe and n_gpu == 1 and not slo["fits_vram"])
@@ -387,11 +632,12 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {
             "slo": slo,
             "quant_sweep": sweep,
+            "quant_sweep_scope": sweep_scope,
+            "quant_sweep_num_gpus": n_gpu,
             "moe_offload": offload,
             "launch_configs": launch,
         }
-        cmp_list = args.get("compare_gpus")
-        if isinstance(cmp_list, list) and cmp_list:
+        if cmp_list:
             out["economics_comparison"] = compare_serving_economics(
                 cfg,
                 cmp_list,
@@ -405,40 +651,38 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return out
 
     if name == "proofline_diff":
-        gpu_a = str(args.get("gpu_a", "rtx5090_measured"))
-        gpu_b = str(args.get("gpu_b") or gpu_a)
-        rep_a = _run_target_check(
-            {
-                "target": args["target_a"],
-                "input_spec": args.get("input_spec"),
-                "gpu": gpu_a,
-                "dtype": args.get("dtype", "bf16"),
-            }
+        _reject_unknown_keys(
+            args,
+            {"target_a", "target_b", "input_spec", "gpu_a", "gpu_b", "dtype", "max_regression_pct"},
+            "proofline_diff",
         )
-        rep_b = _run_target_check(
-            {
-                "target": args["target_b"],
-                "input_spec": args.get("input_spec"),
-                "gpu": gpu_b,
-                "dtype": args.get("dtype", "bf16"),
-            }
-        )
+        target_a = _req_nonempty_str(args, "target_a")
+        target_b = _req_nonempty_str(args, "target_b")
+        gpu_a = _req_nonempty_str(args, "gpu_a", "rtx5090_measured")
+        gpu_b = _req_nonempty_str(args, "gpu_b") if "gpu_b" in args else gpu_a
+        dtype = _req_nonempty_str(args, "dtype", "bf16")
+        max_reg = _req_strict_float(args, "max_regression_pct", 0.0) if "max_regression_pct" in args else None
+        chk_a: dict[str, Any] = {"target": target_a, "gpu": gpu_a, "dtype": dtype}
+        chk_b: dict[str, Any] = {"target": target_b, "gpu": gpu_b, "dtype": dtype}
+        if "input_spec" in args:
+            inp_s = _req_nonempty_str(args, "input_spec")
+            chk_a["input_spec"] = inp_s
+            chk_b["input_spec"] = inp_s
+        rep_a = _run_target_check(chk_a)
+        rep_b = _run_target_check(chk_b)
         d = diff_reports(
             rep_a,
             rep_b,
-            label_a=f"{args['target_a']}@{gpu_a}",
-            label_b=f"{args['target_b']}@{gpu_b}",
-            max_regression_pct=args.get("max_regression_pct"),
+            label_a=f"{target_a}@{gpu_a}",
+            label_b=f"{target_b}@{gpu_b}",
+            max_regression_pct=max_reg,
         )
         d["markdown"] = format_diff_markdown(d)
         return d
 
     if name == "proofline_advise":
         target, input_spec, gpu_spec, dtype, include_backward = _parse_advise_args(args)
-        try:
-            gpu, _ = parse_device_spec(gpu_spec)
-        except KeyError as exc:
-            raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
+        gpu = _parse_single_gpu_spec(gpu_spec, command="proofline_advise")
         if target.lower().endswith(".gguf"):
             return advise_gguf_graph(target, gpu=gpu)
         assert input_spec is not None
@@ -447,60 +691,160 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return advise_torch_graph(model, inp, gpu=gpu, dtype=dtype, include_backward=include_backward)
 
     if name == "proofline_plan":
-        mode = str(args.get("mode", "lora"))
-        target = str(args["target"]).strip()
-        gpu, n_gpu = parse_device_spec(str(args.get("gpu", "rtx5090_measured")))
-        dtype = str(args.get("dtype", "bf16"))
+        _reject_unknown_keys(
+            args,
+            {
+                "mode", "target", "input_spec", "gpu", "dtype", "base_quant",
+                "lora_rank", "world_size", "group_size", "batch_size", "seq_len", "prompt_len", "gen_len",
+            },
+            "proofline_plan",
+        )
+        for ak, av in args.items():
+            if av is None:
+                raise ValueError(f"'{ak}' must not be null (omit the field to use default)")
+        mode = _req_nonempty_str(args, "mode", "lora")
+        if mode not in ("train_saturate", "lora", "grpo", "recommend_parallel"):
+            raise ValueError(f"'mode' must be one of 'train_saturate', 'lora', 'grpo', 'recommend_parallel', got {mode!r}")
+        mode_allowed: dict[str, set[str]] = {
+            "lora": {"mode", "target", "input_spec", "gpu", "dtype", "base_quant", "lora_rank", "batch_size", "seq_len"},
+            "grpo": {"mode", "target", "gpu", "dtype", "base_quant", "lora_rank", "world_size", "group_size", "batch_size", "seq_len", "prompt_len", "gen_len"},
+            "recommend_parallel": {"mode", "target", "input_spec", "gpu", "dtype", "world_size"},
+            "train_saturate": {"mode", "target", "input_spec", "gpu", "dtype"},
+        }
+        disallowed = sorted(set(args.keys()) - mode_allowed[mode])
+        if disallowed:
+            raise ValueError(
+                f"Argument(s) {disallowed} are not supported for proofline_plan mode={mode!r}"
+            )
+        target = _req_nonempty_str(args, "target")
+        if target.strip().lower().endswith(".gguf"):
+            raise ValueError("GGUF targets are supported by proofline_check/proofline_fit/proofline_advise, not proofline_plan")
+        gpu_spec = _req_nonempty_str(args, "gpu", "rtx5090_measured")
+        if mode in ("grpo", "recommend_parallel"):
+            gpu, n_gpu = _parse_gpu_spec(gpu_spec)
+        else:
+            gpu = _parse_single_gpu_spec(gpu_spec, command=f"proofline_plan(mode={mode!r})")
+            n_gpu = 1
+        dtype = _req_nonempty_str(args, "dtype", "bf16")
         if mode == "lora":
+            base_quant = _req_nonempty_str(args, "base_quant", "nf4")
+            lora_r = _req_strict_int(args, "lora_rank", 16, min_val=1)
+            batch_sz = _req_strict_int(args, "batch_size", 4, min_val=1)
+            seq_l = _req_strict_int(args, "seq_len", 2048, min_val=1)
             if _is_llm_target(target):
                 cfg = _resolve_llm_config(target)
                 return analyze_lora_training(
                     cfg,
                     gpu,
                     dtype=dtype,
-                    base_quant=str(args.get("base_quant", "nf4")),
-                    rank=int(args.get("lora_rank", 16)),
+                    base_quant=base_quant,
+                    rank=lora_r,
+                    batch_size=batch_sz,
+                    seq_len=seq_l,
                 )
+            if "input_spec" not in args:
+                raise ValueError("input_spec is required for PyTorch module LoRA planning")
+            inp_s = _req_nonempty_str(args, "input_spec")
             _lbl, model = _instantiate_model(target, meta_init=True)
-            inp = parse_input_spec(str(args.get("input_spec", "4,128,512")), default_dtype=dtype)
+            inp = parse_input_spec(inp_s, default_dtype=dtype)
             return analyze_lora_training(
                 model,
                 gpu,
                 example_input=inp,
                 dtype=dtype,
-                base_quant=str(args.get("base_quant", "nf4")),
-                rank=int(args.get("lora_rank", 16)),
+                base_quant=base_quant,
+                rank=lora_r,
+                batch_size=batch_sz,
+                seq_len=seq_l,
             )
         if mode == "grpo":
             cfg = _resolve_llm_config(target)
+            ws_grpo = _req_strict_int(args, "world_size", n_gpu, min_val=1)
+            grp_sz = _req_strict_int(args, "group_size", 8, min_val=1)
+            grpo_r = _req_strict_int(args, "lora_rank", 0, min_val=0)
+            batch_sz = _req_strict_int(args, "batch_size", 4, min_val=1)
+            if "seq_len" in args and ("prompt_len" in args or "gen_len" in args):
+                raise ValueError("'seq_len' cannot be combined with 'prompt_len' or 'gen_len' for mode='grpo'")
+            if "seq_len" in args:
+                sl_g = _req_strict_int(args, "seq_len", 1024, min_val=2)
+                p_len = sl_g // 2
+                g_len = sl_g - p_len
+            else:
+                p_len = _req_strict_int(args, "prompt_len", 512, min_val=1)
+                g_len = _req_strict_int(args, "gen_len", 512, min_val=1)
+            q_rollout = _req_nonempty_str(args, "base_quant", dtype)
             return analyze_grpo_step(
                 cfg,
                 gpu,
-                num_gpus=n_gpu,
-                group_size=int(args.get("group_size", 8)),
-                lora_rank=int(args.get("lora_rank", 0)),
+                num_gpus=ws_grpo,
+                prompt_len=p_len,
+                gen_len=g_len,
+                group_size=grp_sz,
+                prompts_per_batch=batch_sz,
+                quant_rollout=q_rollout,
+                train_dtype=dtype,
+                lora_rank=grpo_r,
             )
         if mode == "recommend_parallel":
-            ws = max(1, int(args.get("world_size", n_gpu if n_gpu > 1 else 4)))
+            ws = _req_strict_int(args, "world_size", n_gpu if n_gpu > 1 else 4, min_val=1)
             if _is_llm_target(target):
                 cfg = _resolve_llm_config(target)
                 return recommend_optimal_parallelism(cfg, gpu=gpu, world_size=ws, dtype=dtype, phase="train")
+            if "input_spec" not in args:
+                raise ValueError("input_spec is required for PyTorch module parallel recommendation")
+            inp_s = _req_nonempty_str(args, "input_spec")
             _lbl, model = _instantiate_model(target, meta_init=True)
-            inp = parse_input_spec(str(args.get("input_spec", "32,256,512")), default_dtype=dtype)
+            inp = parse_input_spec(inp_s, default_dtype=dtype)
             return recommend_optimal_parallelism(model, inp, gpu=gpu, world_size=ws, dtype=dtype, phase="train")
+        # mode == "train_saturate"
+        if "input_spec" not in args:
+            raise ValueError("input_spec is required for PyTorch module train_saturate planning")
+        inp_s = _req_nonempty_str(args, "input_spec")
         _lbl, model = _instantiate_model(target, meta_init=True)
-        inp = parse_input_spec(str(args.get("input_spec", "8,256,512")), default_dtype=dtype)
+        inp = parse_input_spec(inp_s, default_dtype=dtype)
         return analyze_training_saturation(model, inp, gpu=gpu, dtype=dtype)
 
     if name == "proofline_lint_triton":
-        fn = load_target(str(args["target"]))
-        gpu, _ = parse_device_spec(str(args.get("gpu", "rtx5090_measured")))
-        grid = tuple(int(x) for x in (args.get("grid") or [128]))
+        _reject_unknown_keys(args, {"target", "grid", "block_sizes", "gpu", "dtype"}, "proofline_lint_triton")
+        target = _req_nonempty_str(args, "target")
+        gpu_spec = _req_nonempty_str(args, "gpu", "rtx5090_measured")
+        dtype = _req_nonempty_str(args, "dtype", "bf16")
+        if "grid" in args:
+            raw_grid = args["grid"]
+            if not isinstance(raw_grid, list) or len(raw_grid) == 0:
+                raise ValueError("'grid' must be a non-empty list of positive integers")
+            grid_vals: list[int] = []
+            for gx in raw_grid:
+                if isinstance(gx, bool) or not isinstance(gx, int) or gx <= 0:
+                    raise ValueError(f"'grid' entries must be positive integers, got {gx!r}")
+                grid_vals.append(gx)
+            grid = tuple(grid_vals)
+        else:
+            grid = (128,)
+        if "block_sizes" in args:
+            block_sizes = args["block_sizes"]
+            if not isinstance(block_sizes, dict):
+                raise ValueError("'block_sizes' must be an object mapping block names to positive integers")
+            clean_bs: dict[str, int] = {}
+            for bk, bv in block_sizes.items():
+                if not isinstance(bk, str) or not bk.strip():
+                    raise ValueError(f"'block_sizes' keys must be non-empty strings, got {bk!r}")
+                bk_s = bk.strip()
+                if bk_s in clean_bs:
+                    raise ValueError(f"Duplicate 'block_sizes' key after stripping whitespace: {bk_s!r}")
+                if isinstance(bv, bool) or not isinstance(bv, int) or bv <= 0:
+                    raise ValueError(f"'block_sizes[{bk!r}]' must be a positive integer, got {bv!r}")
+                clean_bs[bk_s] = bv
+            block_sizes = clean_bs
+        else:
+            block_sizes = None
+        gpu = _parse_single_gpu_spec(gpu_spec, command="proofline_lint_triton")
+        fn = load_target(target)
         return lint_triton_kernel(
             fn,
             grid=grid,
-            block_sizes=args.get("block_sizes"),
-            dtype=str(args.get("dtype", "bf16")),
+            block_sizes=block_sizes,
+            dtype=dtype,
             gpu=gpu,
         )
 
@@ -521,10 +865,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             memory_budget_mb,
         ) = _parse_blueprint_args(args)
         inp = parse_input_spec(input_spec, default_dtype=dtype)
-        try:
-            gpu, _ = parse_device_spec(gpu_spec)
-        except KeyError as exc:
-            raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
+        gpu = _parse_single_gpu_spec(gpu_spec, command="proofline_blueprint")
         _lbl, model = _instantiate_model(target, meta_init=True)
         return plan_fusion_blueprint(
             model,
@@ -549,9 +890,16 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         preset_by_low = {k.lower(): k for k in GPU_PRESETS}
         if parsed["ptx_source"] is not None:
             if arch_val is not None:
-                p_key = preset_by_low.get(arch_val.strip().lower())
+                import re as _re
+
+                low_pa = arch_val.strip().lower()
+                p_key = preset_by_low.get(low_pa)
                 if p_key is not None and str(GPU_PRESETS[p_key].arch).startswith("sm"):
                     arch_val = GPU_PRESETS[p_key].arch
+                elif not _re.match(r"^sm_?\d+[a-z]?$", low_pa):
+                    dev_pa = _parse_single_gpu_spec(arch_val, command="proofline_verify_ptx")
+                    if str(dev_pa.arch).startswith("sm"):
+                        arch_val = dev_pa.arch
             return verify_ptx_kernel(
                 parsed["ptx_source"],
                 arch=arch_val,
@@ -584,6 +932,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 arch_val = sm_to_preset[low_arch]
             elif low_arch in preset_by_low:
                 arch_val = preset_by_low[low_arch]
+            _parse_single_gpu_spec(arch_val, command="proofline_verify_ptx")
         fn = load_target(parsed["target"])
         try:
             return verify_triton_kernel(
@@ -599,7 +948,6 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
 
     if name == "proofline_optimize":
-        import math
         from .meter import _parse_dtype
         from .optimizer import VALID_DEPTHS, optimize_module
 
@@ -608,6 +956,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "include_backward", "recompute_policy", "memory_budget_mb",
             "max_regs_per_thread", "emit_triton", "use_z3",
             "ptx_source", "ptxas_log", "inductor_code", "trace_json",
+            "ncu_csv", "sass_dump", "inductor_cache", "target_kernel_name",
         }
         unknown = set(args.keys()) - allowed
         if unknown:
@@ -628,14 +977,16 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         eval_mode = args.get("eval_mode", not include_backward)
         if not isinstance(eval_mode, bool):
             raise ValueError("eval_mode must be a boolean")
+        has_recompute = "recompute_policy" in args
+        has_mem_budget = "memory_budget_mb" in args
+        if not include_backward and (has_recompute or has_mem_budget):
+            raise ValueError("recompute_policy and memory_budget_mb require include_backward=true")
         recompute_policy = args.get("recompute_policy")
         memory_budget_mb = args.get("memory_budget_mb")
-        if not include_backward and (recompute_policy is not None or memory_budget_mb is not None):
-            raise ValueError("recompute_policy and memory_budget_mb require include_backward=true")
-        if recompute_policy is not None:
+        if has_recompute:
             if not isinstance(recompute_policy, str) or recompute_policy not in ("auto", "store_all", "recompute_cheap"):
                 raise ValueError("recompute_policy must be one of 'auto', 'store_all', 'recompute_cheap'")
-        if memory_budget_mb is not None:
+        if has_mem_budget:
             if isinstance(memory_budget_mb, bool) or not isinstance(memory_budget_mb, (int, float)) or not math.isfinite(float(memory_budget_mb)) or float(memory_budget_mb) <= 0.0:
                 raise ValueError("memory_budget_mb must be a finite number > 0")
         max_regs = args.get("max_regs_per_thread", 128)
@@ -658,7 +1009,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(use_z3, bool):
             raise ValueError("use_z3 must be a boolean")
         opt_strs: dict[str, str | None] = {}
-        for k_opt in ("ptx_source", "ptxas_log", "inductor_code", "trace_json"):
+        for k_opt in ("ptx_source", "ptxas_log", "inductor_code", "trace_json", "ncu_csv", "sass_dump", "inductor_cache", "target_kernel_name"):
             if k_opt in args:
                 val = args[k_opt]
                 if not isinstance(val, str) or not val.strip():
@@ -666,11 +1017,8 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 opt_strs[k_opt] = val
             else:
                 opt_strs[k_opt] = None
-        try:
-            gpu, _ = parse_device_spec(gpu_spec)
-        except KeyError as exc:
-            raise ValueError(exc.args[0] if exc.args else str(exc)) from exc
-        inp = parse_input_spec(input_spec)
+        gpu = _parse_single_gpu_spec(gpu_spec, command="proofline_optimize")
+        inp = parse_input_spec(input_spec, default_dtype=dtype)
         _lbl, model = _instantiate_model(target, meta_init=True)
         return optimize_module(
             model,
@@ -690,7 +1038,266 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             ptxas_log=opt_strs["ptxas_log"],
             inductor_code=opt_strs["inductor_code"],
             trace_json=opt_strs["trace_json"],
+            ncu_csv=opt_strs["ncu_csv"],
+            sass_dump=opt_strs["sass_dump"],
+            inductor_cache=opt_strs["inductor_cache"],
+            target_kernel_name=opt_strs["target_kernel_name"],
         )
+
+    if name == "proofline_schedule":
+        from .non_gemm_solvers import (
+            solve_attention_schedule,
+            solve_fused_reduction_schedule,
+            solve_moe_grouped_gemm_schedule,
+        )
+        from .schedule_solver import prove_schedule_z3, solve_gemm_schedule
+
+        fam = args.get("family")
+        if not isinstance(fam, str) or fam not in ("attention", "moe", "reduction", "gemm"):
+            raise ValueError("family must be one of 'attention', 'moe', 'reduction', 'gemm'")
+
+        common_keys = {"family", "gpu", "dtype", "top_k", "max_regs_per_thread"}
+        family_allowed = {
+            "attention": common_keys | {
+                "batch", "num_q_heads", "num_kv_heads", "q_len", "kv_len", "head_dim",
+                "v_head_dim", "causal", "kv_dtype", "mla_kv_lora_rank", "mla_rope_dim", "paged_kv_block_size",
+            },
+            "moe": common_keys | {
+                "num_experts", "total_tokens", "top_k_experts", "hidden_dim", "ffn_dim",
+                "routing_counts", "skew_factor", "gated_mlp", "weight_dtype",
+            },
+            "reduction": common_keys | {"op_kind", "num_rows", "hidden_dim"},
+            "gemm": common_keys | {"batch", "m", "n", "k", "use_z3"},
+        }
+        unk_s = set(args.keys()) - family_allowed[fam]
+        if unk_s:
+            raise ValueError(f"unsupported argument(s) for proofline_schedule(family={fam!r}): {', '.join(sorted(unk_s))}")
+
+        gpu_spec = args.get("gpu", "rtx5090_measured")
+        dtype = args.get("dtype", "bf16")
+        if not isinstance(gpu_spec, str) or not gpu_spec.strip():
+            raise ValueError("gpu must be a non-empty string")
+        if not isinstance(dtype, str) or not dtype.strip():
+            raise ValueError("dtype must be a non-empty string")
+        gpu = _parse_single_gpu_spec(gpu_spec, command="proofline_schedule")
+
+        top_k = args.get("top_k", 3)
+        max_regs = args.get("max_regs_per_thread", 255)
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1 or top_k > 20:
+            raise ValueError("top_k must be an integer in [1, 20]")
+        if isinstance(max_regs, bool) or not isinstance(max_regs, int) or max_regs < 1 or max_regs > 255:
+            raise ValueError("max_regs_per_thread must be an integer in [1, 255]")
+
+        def _mcp_opt_pos_int(key: str, default: int | None = None) -> int | None:
+            if key not in args:
+                return default
+            v = args[key]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"{key} must be a positive integer, got {v!r}")
+            return int(v)
+
+        if fam == "attention":
+            causal_v = args.get("causal", True)
+            if not isinstance(causal_v, bool):
+                raise ValueError("causal must be a boolean")
+            if "kv_dtype" in args and (not isinstance(args["kv_dtype"], str) or not args["kv_dtype"].strip()):
+                raise ValueError("kv_dtype must be a non-empty string")
+            return solve_attention_schedule(
+                batch=_mcp_opt_pos_int("batch", 1),  # type: ignore[arg-type]
+                num_q_heads=_mcp_opt_pos_int("num_q_heads", 32),  # type: ignore[arg-type]
+                num_kv_heads=_mcp_opt_pos_int("num_kv_heads", None),
+                q_len=_mcp_opt_pos_int("q_len", 1),  # type: ignore[arg-type]
+                kv_len=_mcp_opt_pos_int("kv_len", 4096),  # type: ignore[arg-type]
+                head_dim=_mcp_opt_pos_int("head_dim", 128),  # type: ignore[arg-type]
+                v_head_dim=_mcp_opt_pos_int("v_head_dim", None),
+                causal=causal_v,
+                dtype=dtype,
+                kv_dtype=args.get("kv_dtype"),
+                device=gpu,
+                mla_kv_lora_rank=_mcp_opt_pos_int("mla_kv_lora_rank", None),
+                mla_rope_dim=_mcp_opt_pos_int("mla_rope_dim", 64),  # type: ignore[arg-type]
+                paged_kv_block_size=_mcp_opt_pos_int("paged_kv_block_size", None),
+                top_k=top_k,
+                max_regs_per_thread=max_regs,
+            )
+        if fam == "moe":
+            skew_v = args.get("skew_factor", 1.0)
+            if isinstance(skew_v, bool) or not isinstance(skew_v, (int, float)) or not math.isfinite(float(skew_v)) or float(skew_v) < 1.0:
+                raise ValueError("skew_factor must be a finite number >= 1.0")
+            gated_v = args.get("gated_mlp", True)
+            if not isinstance(gated_v, bool):
+                raise ValueError("gated_mlp must be a boolean")
+            if "weight_dtype" in args and (not isinstance(args["weight_dtype"], str) or not args["weight_dtype"].strip()):
+                raise ValueError("weight_dtype must be a non-empty string")
+            rc_arg = args.get("routing_counts") if "routing_counts" in args else None
+            if "routing_counts" in args:
+                if not isinstance(rc_arg, list) or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in rc_arg):
+                    raise ValueError("routing_counts must be a JSON array of non-negative integers")
+            return solve_moe_grouped_gemm_schedule(
+                num_experts=_mcp_opt_pos_int("num_experts", 64),  # type: ignore[arg-type]
+                total_tokens=_mcp_opt_pos_int("total_tokens", 128),  # type: ignore[arg-type]
+                top_k_experts=_mcp_opt_pos_int("top_k_experts", 8),  # type: ignore[arg-type]
+                hidden_dim=_mcp_opt_pos_int("hidden_dim", 4096),  # type: ignore[arg-type]
+                ffn_dim=_mcp_opt_pos_int("ffn_dim", 14336),  # type: ignore[arg-type]
+                routing_counts=rc_arg,
+                skew_factor=float(skew_v),
+                gated_mlp=gated_v,
+                dtype=dtype,
+                weight_dtype=args.get("weight_dtype"),
+                device=gpu,
+                top_k=top_k,
+                max_regs_per_thread=max_regs,
+            )
+        if fam == "reduction":
+            op_k = args.get("op_kind", "rmsnorm")
+            if not isinstance(op_k, str) or not op_k.strip():
+                raise ValueError("op_kind must be a non-empty string")
+            return solve_fused_reduction_schedule(
+                num_rows=_mcp_opt_pos_int("num_rows", 256),  # type: ignore[arg-type]
+                hidden_dim=_mcp_opt_pos_int("hidden_dim", 4096),  # type: ignore[arg-type]
+                op_kind=op_k,
+                dtype=dtype,
+                device=gpu,
+                top_k=top_k,
+                max_regs_per_thread=max_regs,
+            )
+        use_z3_v = args.get("use_z3", False)
+        if not isinstance(use_z3_v, bool):
+            raise ValueError("use_z3 must be a boolean")
+        m_g = _mcp_opt_pos_int("m", 128)
+        n_g = _mcp_opt_pos_int("n", 4096)
+        k_g = _mcp_opt_pos_int("k", 4096)
+        b_g = _mcp_opt_pos_int("batch", 1)
+        assert m_g is not None and n_g is not None and k_g is not None and b_g is not None
+        rep_g = solve_gemm_schedule(
+            m_g,
+            n_g,
+            k_g,
+            batch=b_g,
+            dtype=dtype,
+            device=gpu,
+            top_k=top_k,
+            max_regs_per_thread=max_regs,
+        )
+        if use_z3_v:
+            rep_g["z3_certificate"] = prove_schedule_z3(
+                m_g,
+                n_g,
+                k_g,
+                gpu,
+                batch=b_g,
+                dtype=dtype,
+                max_regs_per_thread=max_regs,
+            )
+        return rep_g
+
+    if name == "proofline_reconcile":
+        from .hw_evidence import reconcile_hardware_evidence
+        from .optimizer import optimize_module
+
+        allowed_r = {"target", "input_spec", "gpu", "dtype", "ncu_csv", "sass_dump", "inductor_cache", "ptxas_log", "target_kernel_name"}
+        unk_r = set(args.keys()) - allowed_r
+        if unk_r:
+            raise ValueError(f"unknown argument(s) for proofline_reconcile: {', '.join(sorted(unk_r))}")
+        str_args: dict[str, str | None] = {}
+        for k in allowed_r:
+            if k in args:
+                val = args[k]
+                if not isinstance(val, str) or not val.strip():
+                    raise ValueError(f"{k} must be a non-empty string when provided")
+                str_args[k] = val
+            else:
+                str_args[k] = None
+        if not any(str_args[k] is not None for k in ("ncu_csv", "sass_dump", "inductor_cache", "ptxas_log")):
+            raise ValueError("proofline_reconcile requires at least one of ncu_csv, sass_dump, inductor_cache, ptxas_log")
+        if (str_args["target"] is None) != (str_args["input_spec"] is None):
+            raise ValueError("target and input_spec must be provided together in proofline_reconcile")
+        gpu_spec = str_args["gpu"] or "rtx5090_measured"
+        dtype = str_args["dtype"] or "bf16"
+        gpu = _parse_single_gpu_spec(gpu_spec, command="proofline_reconcile")
+        plan_opt: dict[str, Any] | None = None
+        if str_args["target"] is not None:
+            inp = parse_input_spec(str_args["input_spec"], default_dtype=dtype)
+            _lbl, mod = _instantiate_model(str_args["target"], meta_init=True)
+            plan_opt = optimize_module(mod, inp, gpu=gpu, dtype=dtype, depth="kernel")
+        return reconcile_hardware_evidence(
+            plan_opt,
+            ncu_csv=str_args["ncu_csv"],
+            sass_dump=str_args["sass_dump"],
+            inductor_cache=str_args["inductor_cache"],
+            ptxas_log=str_args["ptxas_log"],
+            device=gpu,
+            target_kernel_name=str_args["target_kernel_name"],
+        )
+
+    if name == "proofline_bench":
+        import torch
+        from .bench import _isolated_rng_context, benchmark_pair
+
+        allowed_b = {
+            "baseline", "candidate", "input_spec", "dtype", "backend", "warmup", "iters",
+            "flush_l2", "allow_shared_gpu", "check_parity", "rtol", "atol", "seed", "max_regression_pct",
+        }
+        unk_b = set(args.keys()) - allowed_b
+        if unk_b:
+            raise ValueError(f"unknown argument(s) for proofline_bench: {', '.join(sorted(unk_b))}")
+        for req_k in ("baseline", "candidate", "input_spec"):
+            if not isinstance(args.get(req_k), str) or not str(args.get(req_k)).strip():
+                raise ValueError(f"proofline_bench requires non-empty string '{req_k}'")
+        seed_raw = args.get("seed", 0)
+        if isinstance(seed_raw, bool) or not isinstance(seed_raw, int) or seed_raw < 0 or seed_raw > (2**63 - 1):
+            raise ValueError("seed must be an integer in [0, 2^63-1]")
+        dtype = args.get("dtype", "bf16")
+        if not isinstance(dtype, str) or not dtype.strip():
+            raise ValueError("dtype must be a non-empty string")
+        if "backend" in args and (not isinstance(args["backend"], str) or args["backend"] not in ("cuda", "cpu", "mps")):
+            raise ValueError("backend must be one of 'cuda', 'cpu', 'mps'")
+        for bk in ("flush_l2", "allow_shared_gpu", "check_parity"):
+            if bk in args and not isinstance(args[bk], bool):
+                raise ValueError(f"{bk} must be a boolean")
+        warmup_v = args.get("warmup", 8)
+        iters_v = args.get("iters", 30)
+        if isinstance(warmup_v, bool) or not isinstance(warmup_v, int) or warmup_v < 0:
+            raise ValueError("warmup must be an integer >= 0")
+        if isinstance(iters_v, bool) or not isinstance(iters_v, int) or iters_v < 1:
+            raise ValueError("iters must be an integer >= 1")
+        for fk in ("rtol", "atol", "max_regression_pct"):
+            if fk in args:
+                fv = args[fk]
+                if isinstance(fv, bool) or not isinstance(fv, (int, float)) or not math.isfinite(float(fv)):
+                    raise ValueError(f"{fk} must be a finite number")
+                if fk in ("rtol", "atol") and float(fv) < 0.0:
+                    raise ValueError(f"{fk} must be >= 0")
+        # Isolate CPU + ALL initialized CUDA/MPS/Python/NumPy RNG across instantiation, input creation, AND benchmark!
+        # Both baseline and candidate receive an IDENTICAL full RNG stream (Python random + NumPy + Torch CPU + CUDA/MPS).
+        from .subcommands import _seed_all_rngs_for_init
+
+        cpu_dev = torch.device("cpu")
+        with _isolated_rng_context(cpu_dev, 0, seed=None):
+            _seed_all_rngs_for_init(seed_raw)
+            lb, base_mod = _instantiate_model(args["baseline"], meta_init=False)
+            _seed_all_rngs_for_init(seed_raw)
+            lc, cand_mod = _instantiate_model(args["candidate"], meta_init=False)
+            _seed_all_rngs_for_init(seed_raw)
+            inp = parse_input_spec(args["input_spec"], default_dtype=dtype)
+            return benchmark_pair(
+                base_mod,
+                cand_mod,
+                inp,
+                dtype=dtype,
+                backend=args.get("backend"),
+                warmup=warmup_v,
+                iters=iters_v,
+                flush_l2=args.get("flush_l2", True),
+                allow_shared_gpu=args.get("allow_shared_gpu", False),
+                check_parity=args.get("check_parity", True),
+                rtol=args.get("rtol"),
+                atol=args.get("atol"),
+                seed=seed_raw,
+                max_regression_pct=args.get("max_regression_pct"),
+                label_baseline=lb,
+                label_candidate=lc,
+            )
 
     raise KeyError(f"unknown tool: {name}")
 
@@ -778,15 +1385,15 @@ def _parse_blueprint_args(
         raise ValueError("'dtype' must be a non-empty string")
     _parse_dtype(dtype.strip())
 
-    eval_mode = args.get("eval_mode", True)
-    if not isinstance(eval_mode, bool):
-        raise ValueError(f"'eval_mode' must be a boolean, got {type(eval_mode).__name__}: {eval_mode!r}")
-
     include_backward = args.get("include_backward", False)
     if not isinstance(include_backward, bool):
         raise ValueError(
             f"'include_backward' must be a boolean, got {type(include_backward).__name__}: {include_backward!r}"
         )
+
+    eval_mode = args.get("eval_mode", not include_backward)
+    if not isinstance(eval_mode, bool):
+        raise ValueError(f"'eval_mode' must be a boolean, got {type(eval_mode).__name__}: {eval_mode!r}")
 
     recompute_policy = args.get("recompute_policy", "auto")
     if not isinstance(recompute_policy, str) or recompute_policy not in ("auto", "store_all", "recompute_cheap"):
@@ -813,8 +1420,8 @@ def _parse_blueprint_args(
         raise ValueError(
             f"'max_regs_per_thread' must be an integer, got {type(max_regs).__name__}: {max_regs!r}"
         )
-    if max_regs <= 0:
-        raise ValueError(f"'max_regs_per_thread' must be > 0, got {max_regs}")
+    if max_regs < 1 or max_regs > 255:
+        raise ValueError(f"'max_regs_per_thread' must be between 1 and 255, got {max_regs}")
 
     max_halo_radius: int | None = None
     if "max_halo_radius" in args:
@@ -912,7 +1519,12 @@ def _parse_verify_ptx_args(args: dict[str, Any]) -> dict[str, Any]:
     if max_dim < 1:
         raise ValueError(f"'max_dim' must be >= 1, got {max_dim}")
 
-    dtype = args.get("dtype", "bf16")
+    dtype_explicit = "dtype" in args
+    if dtype_explicit and ptx_text is not None:
+        raise ValueError(
+            "'dtype' is only supported for Triton targets; PTX instructions encode operand types directly"
+        )
+    dtype = args["dtype"] if dtype_explicit else "bf16"
     if not isinstance(dtype, str) or not dtype.strip():
         raise ValueError("'dtype' must be a non-empty string")
     dtype = dtype.strip()
@@ -1065,6 +1677,12 @@ def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32602, "message": "Invalid params: 'arguments' must be an object"},
+            }
+        if tname not in {t["name"] for t in MCP_TOOLS}:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Unknown tool: {tname}"},
             }
         targs: dict[str, Any] = params.get("arguments") or {}
         try:

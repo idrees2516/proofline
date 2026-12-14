@@ -750,6 +750,7 @@ def analyze(
     custom_ops: Mapping[Any, CustomOpSpec] | Sequence[CustomOpSpec] | None = None,
     custom_modules: Mapping[Any, CustomModuleSpec] | Sequence[CustomModuleSpec] | None = None,
     enable_custom_ops: bool = True,
+    eval_mode: bool = True,
 ) -> dict[str, Any]:
     """Trace model once via the unified `ComputeDAG` tracer (zero VRAM, caller unmutated)."""
     del warmup
@@ -765,6 +766,7 @@ def analyze(
         custom_ops=custom_ops,
         custom_modules=custom_modules,
         enable_custom_ops=enable_custom_ops,
+        eval_mode=eval_mode,
     )
     ss = dag.notes["stage_summary"]
     fwd_error = dag.notes.get("trace_error")

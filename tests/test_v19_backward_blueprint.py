@@ -117,7 +117,7 @@ def test_version_validation_backcompat_and_mlp_joint_backward() -> None:
     from proofline.mcp_server import handle_mcp_message
 
     pkg_ver = _read_pyproject_version()
-    assert pkg_ver == "1.9.0"
+    assert pkg_ver == "2.0.0"
     assert tuple(int(x) for x in pkg_ver.split(".")[:2]) >= (1, 9)
     assert proofline.__version__ == pkg_ver
     r_init = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
@@ -1210,7 +1210,7 @@ def test_cli_and_live_mcp_backward_blueprint(tmp_path: Path) -> None:
     assert resps[1]["result"]["serverInfo"]["version"] == pkg_ver
 
     tools = {t["name"]: t for t in resps[2]["result"]["tools"]}
-    assert len(tools) == 9
+    assert len(tools) == 12
     bp_props = tools["proofline_blueprint"]["inputSchema"]["properties"]
     assert bp_props["recompute_policy"]["enum"] == ["auto", "store_all", "recompute_cheap"]
     assert bp_props["memory_budget_mb"]["exclusiveMinimum"] == 0.0
