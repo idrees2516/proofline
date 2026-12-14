@@ -30,6 +30,7 @@ formal = [
 ]
 dev = [
     "pytest>=7.4",
+    "numpy>=1.24",
     "z3-solver>=4.12",
     "sympy>=1.12",
 ]
