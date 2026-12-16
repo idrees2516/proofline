@@ -89,6 +89,44 @@ econ = compare_serving_economics(deepseek_v3_config(), ["8xh200", "8xb200", "8xm
 cmds = emit_launch_configs(deepseek_v3_config(), "8xh200", quant="fp8")
 ```
 
+## 实际项目优化
+
+### CleanJepa · 哪些 token 需要跑最后一层 MLP？
+
+在 [CleanJepa 的 I-JEPA 预测器](https://github.com/HappyFox001/CleanJepa/blob/97e4fd019b5c19a0cd86b15426fa566746a8821e/cleanjepa/models/masked_predictor.py#L186-L209)里，4 个目标块分别对同一组上下文做 attention。最后一次 attention 残差相加后，只有目标 token 参与损失计算。补丁让上下文 token 跳过最后的 MLP，同时省去拼接前的一次上下文复制。
+
+| 测量范围 | 结果 |
+| --- | --- |
+| 预测器前向，Proofline 估算 | 1,108.2 → 1,030.5 GFLOP |
+| 预测器前后向，RTX 5090 实测 | 配对耗时降幅的中位数为 4.61%（100 对，95% CI 2.69%–6.60%） |
+| 完整训练步，RTX 5090 实测 | 正反两种运行顺序下，峰值显存分配均减少 309.4 MiB |
+
+[PR #258 的基准测试](https://github.com/HappyFox001/CleanJepa/pull/258)使用 BF16 AMP，batch size 为 128，每个样本有 64 个上下文 token，每个目标块有 32 个 token。整步耗时受运行顺序影响，4.61% 只适用于预测器。
+
+<details>
+<summary>在 CPU 上复现前向计算量估算</summary>
+
+安装 Proofline 和 CleanJepa 的依赖后，在 CleanJepa 仓库根目录分别用 [97e4fd0](https://github.com/HappyFox001/CleanJepa/commit/97e4fd019b5c19a0cd86b15426fa566746a8821e) 和 [56acea8](https://github.com/HappyFox001/CleanJepa/commit/56acea83009b092171c91e208c8393de5b07d950) 两个版本运行以下代码。
+
+```python
+import torch
+from cleanjepa.models import MaskedPredictor
+from proofline import GPU_PRESETS, analyze
+
+model = MaskedPredictor(
+    num_tokens=196, enc_dim=768, pred_dim=384, depth=6, heads=12,
+    pos_embed_type="sincos", norm_eps=1e-6, independent_targets=True,
+)
+ctx = torch.empty(128, 64, 768)
+ctx_idx = torch.arange(64).expand(128, -1)
+targets = torch.arange(64, 192).reshape(1, 4, 32).expand(128, -1, -1)
+report = analyze(model, (ctx, ctx_idx, targets), GPU_PRESETS["rtx5090_measured"], dtype="bf16")
+assert report["ok"], report["error"]
+print(round(report["W_GFLOP"], 1))
+```
+
+</details>
+
 ## 命令入口与多格式前端
 
 Proofline 提供 13 个面向任务的动词子命令（同时 100% 向下兼容全部历史 `--model` / `--llm` 扁平参数）：

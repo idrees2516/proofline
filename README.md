@@ -91,6 +91,44 @@ econ = compare_serving_economics(deepseek_v3_config(), ["8xh200", "8xb200", "8xm
 cmds = emit_launch_configs(deepseek_v3_config(), "8xh200", quant="fp8")
 ```
 
+## Real-world optimizations
+
+### CleanJepa · Which tokens need the last MLP?
+
+In [CleanJepa’s I-JEPA predictor](https://github.com/HappyFox001/CleanJepa/blob/97e4fd019b5c19a0cd86b15426fa566746a8821e/cleanjepa/models/masked_predictor.py#L186-L209), each of four target blocks attends to the same context. After the last attention residual, only the target rows contribute to the loss. The patch skips the final MLP on the context rows and avoids copying the context before concatenation.
+
+| Measurement | Result |
+| --- | --- |
+| Predictor forward, Proofline estimate | 1,108.2 → 1,030.5 GFLOP |
+| Predictor forward + backward, RTX 5090 | Median paired time reduction of 4.61% (100 pairs, 95% CI 2.69–6.60%) |
+| Full training step, RTX 5090 | 309.4 MiB less peak allocated memory in both run orders |
+
+The [benchmark in PR #258](https://github.com/HappyFox001/CleanJepa/pull/258) uses BF16 AMP, batch size 128, 64 context tokens and 32 tokens per target block. Full-step timing varied with run order. The 4.61% figure applies only to the predictor.
+
+<details>
+<summary>Reproduce the forward FLOP estimates on CPU</summary>
+
+With Proofline and CleanJepa's dependencies installed, run this from the CleanJepa checkout at [97e4fd0](https://github.com/HappyFox001/CleanJepa/commit/97e4fd019b5c19a0cd86b15426fa566746a8821e) and [56acea8](https://github.com/HappyFox001/CleanJepa/commit/56acea83009b092171c91e208c8393de5b07d950).
+
+```python
+import torch
+from cleanjepa.models import MaskedPredictor
+from proofline import GPU_PRESETS, analyze
+
+model = MaskedPredictor(
+    num_tokens=196, enc_dim=768, pred_dim=384, depth=6, heads=12,
+    pos_embed_type="sincos", norm_eps=1e-6, independent_targets=True,
+)
+ctx = torch.empty(128, 64, 768)
+ctx_idx = torch.arange(64).expand(128, -1)
+targets = torch.arange(64, 192).reshape(1, 4, 32).expand(128, -1, -1)
+report = analyze(model, (ctx, ctx_idx, targets), GPU_PRESETS["rtx5090_measured"], dtype="bf16")
+assert report["ok"], report["error"]
+print(round(report["W_GFLOP"], 1))
+```
+
+</details>
+
 ## Task Commands & Frontends
 
 Proofline provides 13 task-oriented CLI subcommands (while retaining 100% backwards compatibility with all legacy `--model` / `--llm` flags):
