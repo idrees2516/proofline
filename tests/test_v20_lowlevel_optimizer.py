@@ -831,10 +831,10 @@ def test_optimize_module_cli_verify_ptx_perf_and_mcp_adversarial(tmp_path: Path)
     ptx_rep = json.loads(proc_ptx.stdout)
     assert any(f["code"] == "PTX-PERF-ISA-WGMMA-UNSUPPORTED" for f in ptx_rep["perf_audit"]["findings"])
 
-    # MCP server: `tools/list` has 12 tools including v2.0 `proofline_optimize`/`schedule`/`reconcile`/`bench`; strict schema enforcement
+    # MCP server: `tools/list` has 14 tools including v2.0/v2.1 `proofline_optimize`/`schedule`/`reconcile`/`bench`/`autoloop`/`locate_error`; strict schema enforcement
     list_resp = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     tools = {t["name"]: t for t in list_resp["result"]["tools"]}
-    assert len(tools) == 12 and {"proofline_optimize", "proofline_schedule", "proofline_reconcile", "proofline_bench"} <= set(tools)
+    assert len(tools) == 14 and {"proofline_optimize", "proofline_schedule", "proofline_reconcile", "proofline_bench", "proofline_autoloop", "proofline_locate_error"} <= set(tools)
     assert tools["proofline_optimize"]["inputSchema"]["additionalProperties"] is False
 
     call_resp = handle_mcp_message(

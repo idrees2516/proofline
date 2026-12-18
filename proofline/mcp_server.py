@@ -434,6 +434,200 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "proofline_autoloop",
+        "description": (
+            "General-purpose closed-loop optimization accelerator: zero-GPU candidate pruning & Pareto ranking, "
+            "residual latency gap attribution & stopping oracle, and stateful optimization session management."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["prune", "diagnose", "session_init", "session_status", "session_eval"]},
+                "state_path": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Path to OptimizationSession JSON file"},
+                "baseline": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Baseline module/factory spec"},
+                "candidate": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Single candidate module/factory spec (for session_eval)"},
+                "candidate_id": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Candidate ID (for session_eval)"},
+                "candidates": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "List of model specs or schedule candidate dicts for zero-GPU pruning",
+                    "items": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                },
+                "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Input shape/spec e.g. '4,128,512'"},
+                "gpu": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Target GPU preset or profile JSON path (defaults to 'rtx5090_measured' for init/prune/diagnose; optional in session_eval and if supplied must match session GPU)"},
+                "dtype": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Target numeric precision (defaults to 'bf16' for init/prune/diagnose; inherits session dtype in session_eval)"},
+                "eval_mode": {"type": "boolean", "description": "Eval mode flag (defaults to True for init/prune/diagnose; inherits session eval_mode in session_eval)"},
+                "top_k": {"type": "integer", "default": 5, "minimum": 1, "maximum": 200},
+                "min_expected_speedup_x": {"type": "number", "default": 1.0, "exclusiveMinimum": 0.0},
+                "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
+                "max_regs_per_thread": {"type": "integer", "default": 128, "minimum": 1, "maximum": 255},
+                "prune_pareto_dominated": {"type": "boolean", "default": False},
+                "measured_latency_us": {"type": "number", "exclusiveMinimum": 0.0},
+                "target_efficiency": {"type": "number", "default": 0.9, "minimum": 1e-3, "maximum": 1.0},
+                "patience_no_gain": {"type": "integer", "default": 2, "minimum": 1, "maximum": 100},
+                "min_remaining_headroom_x": {"type": "number", "default": 1.05, "minimum": 1.0},
+                "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "ncu_csv": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                "sass_dump": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                "inductor_cache": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                "inductor_code": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "backend": {"type": "string", "pattern": "^(cuda|cpu|mps|cuda:[0-9]+)$"},
+                "warmup": {"type": "integer", "default": 4, "minimum": 0},
+                "iters": {"type": "integer", "default": 12, "minimum": 1},
+                "flush_l2": {"type": "boolean", "default": True},
+                "allow_shared_gpu": {"type": "boolean", "default": False},
+                "check_parity": {"type": "boolean", "default": True},
+                "skip_prune": {"type": "boolean", "default": False},
+                "seed": {"type": "integer", "default": 0, "minimum": 0, "maximum": 9223372036854775807},
+                "notes": {"type": "string"},
+            },
+            "required": ["action"],
+            "allOf": [
+                {
+                    "if": {"properties": {"action": {"const": "session_status"}}},
+                    "then": {
+                        "required": ["action", "state_path"],
+                        "properties": {
+                            "action": {"const": "session_status"},
+                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "session_init"}}},
+                    "then": {
+                        "required": ["action", "state_path", "baseline", "input_spec"],
+                        "properties": {
+                            "action": {"const": "session_init"},
+                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "baseline": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "eval_mode": {"type": "boolean"},
+                            "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
+                            "max_regs_per_thread": {"type": "integer", "minimum": 1, "maximum": 255},
+                            "target_efficiency": {"type": "number", "minimum": 1e-3, "maximum": 1.0},
+                            "patience_no_gain": {"type": "integer", "minimum": 1, "maximum": 100},
+                            "min_expected_speedup_x": {"type": "number", "exclusiveMinimum": 0.0},
+                            "min_remaining_headroom_x": {"type": "number", "minimum": 1.0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "session_eval"}}},
+                    "then": {
+                        "required": ["action", "state_path", "candidate_id", "baseline", "candidate", "input_spec"],
+                        "properties": {
+                            "action": {"const": "session_eval"},
+                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "candidate_id": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "baseline": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "candidate": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "eval_mode": {"type": "boolean"},
+                            "backend": {"type": "string", "pattern": "^(cuda|cpu|mps|cuda:[0-9]+)$"},
+                            "warmup": {"type": "integer", "minimum": 0},
+                            "iters": {"type": "integer", "minimum": 1},
+                            "flush_l2": {"type": "boolean"},
+                            "allow_shared_gpu": {"type": "boolean"},
+                            "check_parity": {"type": "boolean"},
+                            "seed": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
+                            "skip_prune": {"type": "boolean"},
+                            "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "ncu_csv": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                            "sass_dump": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                            "inductor_cache": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                            "notes": {"type": "string"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "prune"}}},
+                    "then": {
+                        "required": ["action", "baseline", "candidates", "input_spec"],
+                        "properties": {
+                            "action": {"const": "prune"},
+                            "baseline": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "candidates": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                            },
+                            "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "eval_mode": {"type": "boolean"},
+                            "top_k": {"type": "integer", "minimum": 1, "maximum": 200},
+                            "min_expected_speedup_x": {"type": "number", "exclusiveMinimum": 0.0},
+                            "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
+                            "max_regs_per_thread": {"type": "integer", "minimum": 1, "maximum": 255},
+                            "prune_pareto_dominated": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "diagnose"}}},
+                    "then": {
+                        "required": ["action", "baseline", "input_spec"],
+                        "properties": {
+                            "action": {"const": "diagnose"},
+                            "baseline": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "eval_mode": {"type": "boolean"},
+                            "measured_latency_us": {"type": "number", "exclusiveMinimum": 0.0},
+                            "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "ncu_csv": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                            "sass_dump": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                            "inductor_cache": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
+                            "inductor_code": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "target_efficiency": {"type": "number", "minimum": 1e-3, "maximum": 1.0},
+                            "patience_no_gain": {"type": "integer", "minimum": 1, "maximum": 100},
+                            "min_remaining_headroom_x": {"type": "number", "minimum": 1.0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "proofline_locate_error",
+        "description": (
+            "Locate which operator/layer and root cause (precision vs formula bug vs race/TF32) "
+            "explains numerical discrepancy between candidate and baseline, with worst-element witness and causal substitution."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "baseline": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "candidate": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "dtype": {"type": "string", "default": "bf16", "minLength": 1, "pattern": "\\S"},
+                "backend": {"type": "string", "pattern": "^(cuda|cpu|mps|cuda:[0-9]+)$"},
+                "rtol": {"type": "number", "minimum": 0.0},
+                "atol": {"type": "number", "minimum": 0.0},
+                "seed": {"type": "integer", "default": 0, "minimum": 0, "maximum": 9223372036854775807},
+                "eval_mode": {"type": "boolean", "default": True},
+                "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            },
+            "required": ["baseline", "candidate", "input_spec"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -464,15 +658,27 @@ def _req_strict_int(args: dict[str, Any], key: str, default: int, *, min_val: in
     return val
 
 
-def _req_strict_float(args: dict[str, Any], key: str, default: float, *, min_val: float | None = None, max_val: float | None = None) -> float:
+def _req_strict_float(
+    args: dict[str, Any],
+    key: str,
+    default: float,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    exclusive_min: bool = False,
+) -> float:
     val = args[key] if key in args else default
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"'{key}' must be a finite number, got {type(val).__name__}: {val!r}")
-    fv = float(val)
+    try:
+        fv = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"'{key}' must be finite, got overflowing integer") from exc
     if not math.isfinite(fv):
         raise ValueError(f"'{key}' must be finite, got {val!r}")
-    if min_val is not None and fv < min_val:
-        raise ValueError(f"'{key}' must be >= {min_val}, got {fv}")
+    if min_val is not None and ((fv <= min_val) if exclusive_min else (fv < min_val)):
+        op = ">" if exclusive_min else ">="
+        raise ValueError(f"'{key}' must be {op} {min_val}, got {fv}")
     if max_val is not None and fv > max_val:
         raise ValueError(f"'{key}' must be <= {max_val}, got {fv}")
     return fv
@@ -1299,6 +1505,360 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 label_candidate=lc,
             )
 
+    if name == "proofline_autoloop":
+        from .autoloop import OptimizationSession, diagnose_optimization_gap, prune_and_rank_candidates
+        from .subcommands import (
+            _baseline_spec_source_sha256,
+            _isolated_rng_context_for_autoloop,
+            _seed_all_rngs_for_init,
+        )
+
+        def _opt_str_arg(k: str) -> str | None:
+            if k not in args:
+                return None
+            v = args[k]
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"{k} must be a non-empty string if provided")
+            return v.strip()
+
+        def _opt_raw_str_arg(k: str) -> str | None:
+            if k not in args:
+                return None
+            v = args[k]
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError(f"{k} must be a non-empty string if provided")
+            v_strip = v.strip()
+            if "\n" not in v and "\r" not in v and os.path.isfile(v_strip):
+                return v_strip
+            return v
+
+        def _opt_str_or_map_arg(k: str) -> str | dict[str, Any] | None:
+            if k not in args:
+                return None
+            v = args[k]
+            if isinstance(v, dict):
+                if not v:
+                    raise ValueError(f"{k} must be a non-empty string or non-empty object if provided")
+                return v
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+            raise ValueError(f"{k} must be a non-empty string or non-empty object if provided")
+
+        def _opt_raw_str_or_map_arg(k: str) -> str | dict[str, Any] | None:
+            if k not in args:
+                return None
+            v = args[k]
+            if isinstance(v, dict):
+                if not v:
+                    raise ValueError(f"{k} must be a non-empty string or non-empty object if provided")
+                return v
+            if isinstance(v, str) and v.strip():
+                v_strip = v.strip()
+                if "\n" not in v and "\r" not in v and os.path.isfile(v_strip):
+                    return v_strip
+                return v
+            raise ValueError(f"{k} must be a non-empty string or non-empty object if provided")
+
+        def _opt_backend_arg() -> str | None:
+            if "backend" not in args:
+                return None
+            bv = args["backend"]
+            if not isinstance(bv, str):
+                raise ValueError(f"backend must be 'cuda', 'cpu', 'mps', or 'cuda:<idx>', got {bv!r}")
+            bs = bv.strip().lower()
+            if bs in ("cuda", "cpu", "mps"):
+                return bs
+            if bs.startswith("cuda:") and bs.split(":", 1)[1].isdigit():
+                return f"cuda:{int(bs.split(':', 1)[1])}"
+            raise ValueError(f"backend must be 'cuda', 'cpu', 'mps', or 'cuda:<idx>', got {bv!r}")
+
+        action_allowed = {
+            "session_status": {"action", "state_path"},
+            "session_init": {
+                "action", "state_path", "baseline", "input_spec", "gpu", "dtype", "eval_mode",
+                "memory_budget_mb", "max_regs_per_thread", "target_efficiency", "patience_no_gain",
+                "min_expected_speedup_x", "min_remaining_headroom_x",
+            },
+            "prune": {
+                "action", "baseline", "candidates", "input_spec", "gpu", "dtype", "eval_mode",
+                "top_k", "min_expected_speedup_x", "memory_budget_mb", "max_regs_per_thread",
+                "prune_pareto_dominated",
+            },
+            "diagnose": {
+                "action", "baseline", "input_spec", "gpu", "dtype", "eval_mode",
+                "measured_latency_us", "ptx_source", "ptxas_log", "ncu_csv", "sass_dump",
+                "inductor_cache", "inductor_code", "target_efficiency", "patience_no_gain",
+                "min_remaining_headroom_x",
+            },
+            "session_eval": {
+                "action", "state_path", "candidate_id", "baseline", "candidate", "input_spec",
+                "gpu", "dtype", "eval_mode", "backend", "warmup", "iters", "flush_l2",
+                "allow_shared_gpu", "check_parity", "seed", "skip_prune", "ptx_source",
+                "ptxas_log", "ncu_csv", "sass_dump", "inductor_cache", "notes",
+            },
+        }
+        action = _req_nonempty_str(args, "action")
+        if action not in action_allowed:
+            raise ValueError(f"unsupported proofline_autoloop action={action!r}")
+        unk_a = set(args.keys()) - action_allowed[action]
+        if unk_a:
+            raise ValueError(f"unknown argument(s) for proofline_autoloop action={action!r}: {', '.join(sorted(unk_a))}")
+
+        if action == "session_status":
+            sp = _req_nonempty_str(args, "state_path")
+            return OptimizationSession.load(sp).summary()
+
+        if action == "session_init":
+            gpu_spec = _req_nonempty_str(args, "gpu", "rtx5090_measured")
+            gpu_obj = _parse_single_gpu_spec(gpu_spec, command="proofline_autoloop")
+            dtype_s = _req_nonempty_str(args, "dtype", "bf16")
+            eval_m = _req_strict_bool(args, "eval_mode", True)
+            sp = _req_nonempty_str(args, "state_path")
+            base_spec = _req_nonempty_str(args, "baseline")
+            inp_s = _req_nonempty_str(args, "input_spec")
+            mem_b = _req_strict_float(args, "memory_budget_mb", 0.0, min_val=0.0, exclusive_min=True) if "memory_budget_mb" in args else None
+            max_regs = _req_strict_int(args, "max_regs_per_thread", 128, min_val=1, max_val=255)
+            targ_eff = _req_strict_float(args, "target_efficiency", 0.90, min_val=1e-3, max_val=1.0)
+            pat_ng = _req_strict_int(args, "patience_no_gain", 2, min_val=1, max_val=100)
+            min_sp = _req_strict_float(args, "min_expected_speedup_x", 1.0, min_val=0.0, exclusive_min=True)
+            min_hr = _req_strict_float(args, "min_remaining_headroom_x", 1.05, min_val=1.0)
+            inp = parse_input_spec(inp_s, default_dtype=dtype_s)
+            lb, bmod = _instantiate_model(base_spec, meta_init=True)
+            sess = OptimizationSession.create(
+                sp,
+                baseline_model=bmod,
+                example_input=inp,
+                gpu=gpu_obj,
+                dtype=dtype_s,
+                eval_mode=eval_m,
+                memory_budget_mb=mem_b,
+                max_regs_per_thread=max_regs,
+                target_efficiency=targ_eff,
+                patience_no_gain=pat_ng,
+                min_expected_speedup_x=min_sp,
+                min_remaining_headroom_x=min_hr,
+                baseline_label=lb,
+                baseline_source_sha256=_baseline_spec_source_sha256(base_spec),
+            )
+            return sess.summary()
+
+        if action == "prune":
+            gpu_spec = _req_nonempty_str(args, "gpu", "rtx5090_measured")
+            gpu_obj = _parse_single_gpu_spec(gpu_spec, command="proofline_autoloop")
+            dtype_s = _req_nonempty_str(args, "dtype", "bf16")
+            eval_m = _req_strict_bool(args, "eval_mode", True)
+            base_spec = _req_nonempty_str(args, "baseline")
+            inp_s = _req_nonempty_str(args, "input_spec")
+            raw_cands = args.get("candidates")
+            if not isinstance(raw_cands, list) or len(raw_cands) == 0:
+                raise ValueError("proofline_autoloop action='prune' requires a non-empty 'candidates' list")
+            for idx, item in enumerate(raw_cands):
+                if not ((isinstance(item, str) and item.strip()) or (isinstance(item, dict) and len(item) > 0)):
+                    raise ValueError(f"candidates[{idx}] must be a non-empty module spec string or non-empty schedule dict")
+            mem_b = _req_strict_float(args, "memory_budget_mb", 0.0, min_val=0.0, exclusive_min=True) if "memory_budget_mb" in args else None
+            top_k = _req_strict_int(args, "top_k", 5, min_val=1, max_val=200)
+            min_sp = _req_strict_float(args, "min_expected_speedup_x", 1.0, min_val=0.0, exclusive_min=True)
+            max_regs = _req_strict_int(args, "max_regs_per_thread", 128, min_val=1, max_val=255)
+            prune_pareto = _req_strict_bool(args, "prune_pareto_dominated", False)
+            inp = parse_input_spec(inp_s, default_dtype=dtype_s)
+            _lb, bmod = _instantiate_model(base_spec, meta_init=True)
+            cand_objs: list[dict[str, Any]] = []
+            for idx, item in enumerate(raw_cands):
+                if isinstance(item, str):
+                    clbl, cmod = _instantiate_model(item.strip(), meta_init=True)
+                    cand_objs.append({"id": f"{idx}:{clbl}", "model": cmod})
+                else:
+                    entry = dict(item)
+                    if "id" in entry:
+                        if not isinstance(entry["id"], str) or not entry["id"].strip():
+                            raise ValueError(f"candidates[{idx}].id must be a non-empty string, got {entry['id']!r}")
+                        entry["id"] = entry["id"].strip()
+                    else:
+                        entry["id"] = f"cand_{idx}"
+                    cand_objs.append(entry)
+            return prune_and_rank_candidates(
+                bmod,
+                cand_objs,
+                example_input=inp,
+                gpu=gpu_obj,
+                dtype=dtype_s,
+                eval_mode=eval_m,
+                top_k=top_k,
+                min_expected_speedup_x=min_sp,
+                memory_budget_mb=mem_b,
+                max_regs_per_thread=max_regs,
+                prune_pareto_dominated=prune_pareto,
+            )
+
+        if action == "diagnose":
+            gpu_spec = _req_nonempty_str(args, "gpu", "rtx5090_measured")
+            gpu_obj = _parse_single_gpu_spec(gpu_spec, command="proofline_autoloop")
+            dtype_s = _req_nonempty_str(args, "dtype", "bf16")
+            eval_m = _req_strict_bool(args, "eval_mode", True)
+            base_spec = _req_nonempty_str(args, "baseline")
+            inp_s = _req_nonempty_str(args, "input_spec")
+            meas_us = _req_strict_float(args, "measured_latency_us", 0.0, min_val=0.0, exclusive_min=True) if "measured_latency_us" in args else None
+            ptx_s = _opt_raw_str_arg("ptx_source")
+            ptxas_s = _opt_raw_str_arg("ptxas_log")
+            ncu_v = _opt_raw_str_or_map_arg("ncu_csv")
+            sass_v = _opt_raw_str_or_map_arg("sass_dump")
+            ind_c = _opt_str_or_map_arg("inductor_cache")
+            ind_code = _opt_raw_str_arg("inductor_code")
+            targ_eff = _req_strict_float(args, "target_efficiency", 0.90, min_val=1e-3, max_val=1.0)
+            pat_ng = _req_strict_int(args, "patience_no_gain", 2, min_val=1, max_val=100)
+            min_hr = _req_strict_float(args, "min_remaining_headroom_x", 1.05, min_val=1.0)
+            inp = parse_input_spec(inp_s, default_dtype=dtype_s)
+            _lb, bmod = _instantiate_model(base_spec, meta_init=True)
+            return diagnose_optimization_gap(
+                model=bmod,
+                example_input=inp,
+                gpu=gpu_obj,
+                dtype=dtype_s,
+                eval_mode=eval_m,
+                measured_latency_us=meas_us,
+                ptx_source=ptx_s,
+                ptxas_log=ptxas_s,
+                ncu_csv=ncu_v,
+                sass_dump=sass_v,
+                inductor_cache=ind_c,
+                inductor_code=ind_code,
+                target_efficiency=targ_eff,
+                patience_no_gain=pat_ng,
+                min_remaining_headroom_x=min_hr,
+            )
+
+        # session_eval
+        sp = _req_nonempty_str(args, "state_path")
+        cid = _req_nonempty_str(args, "candidate_id")
+        base_spec = _req_nonempty_str(args, "baseline")
+        cand_spec = _req_nonempty_str(args, "candidate")
+        inp_s = _req_nonempty_str(args, "input_spec")
+        seed_raw = _req_strict_int(args, "seed", 0, min_val=0, max_val=(2**63 - 1))
+        warmup_v = _req_strict_int(args, "warmup", 4, min_val=0)
+        iters_v = _req_strict_int(args, "iters", 12, min_val=1)
+        flush_l2_v = _req_strict_bool(args, "flush_l2", True)
+        allow_shared_v = _req_strict_bool(args, "allow_shared_gpu", False)
+        check_parity_v = _req_strict_bool(args, "check_parity", True)
+        skip_prune_v = _req_strict_bool(args, "skip_prune", False)
+        backend_v = _opt_backend_arg()
+        ptx_s = _opt_raw_str_arg("ptx_source")
+        ptxas_s = _opt_raw_str_arg("ptxas_log")
+        ncu_v = _opt_raw_str_or_map_arg("ncu_csv")
+        sass_v = _opt_raw_str_or_map_arg("sass_dump")
+        ind_c = _opt_str_or_map_arg("inductor_cache")
+        if "notes" in args:
+            if not isinstance(args["notes"], str):
+                raise ValueError(f"'notes' must be a string, got {type(args['notes']).__name__}: {args['notes']!r}")
+            notes_val = args["notes"]
+        else:
+            notes_val = ""
+        gpu_override_obj = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu"), command="proofline_autoloop") if "gpu" in args else None
+        req_dtype = _req_nonempty_str(args, "dtype") if "dtype" in args else None
+        req_em = _req_strict_bool(args, "eval_mode", True) if "eval_mode" in args else None
+        sess = OptimizationSession.load(sp)
+        if gpu_override_obj is not None and gpu_override_obj != sess._gpu(None):
+            raise ValueError(
+                f"session_eval gpu {gpu_override_obj.name!r} conflicts with session gpu {sess._gpu(None).name!r}"
+            )
+        sess_dtype = str(sess.state["config"]["dtype"])
+        sess_eval_mode = bool(sess.state["config"]["eval_mode"])
+        if req_dtype is not None:
+            from .bench import _parse_bench_dtype_strict as _p_dt
+
+            if _p_dt(req_dtype)[1] != _p_dt(sess_dtype)[1]:
+                raise ValueError(f"session_eval dtype {req_dtype!r} conflicts with session dtype {sess_dtype!r}")
+        if req_em is not None and req_em is not sess_eval_mode:
+            raise ValueError(f"session_eval eval_mode={req_em!r} conflicts with session eval_mode={sess_eval_mode!r}")
+        with _isolated_rng_context_for_autoloop(seed_raw):
+            inp = parse_input_spec(inp_s, default_dtype=sess_dtype)
+            _seed_all_rngs_for_init(seed_raw)
+            _lb, bmod = _instantiate_model(base_spec, meta_init=False)
+            sess_base_lbl = str(sess.state["baseline"].get("label") or "")
+            if sess_base_lbl and _lb != sess_base_lbl:
+                raise ValueError(
+                    f"session_eval baseline {_lb!r} conflicts with persisted session baseline {sess_base_lbl!r}"
+                )
+            _seed_all_rngs_for_init(seed_raw)
+            _lc, cmod = _instantiate_model(cand_spec, meta_init=False)
+            return sess.evaluate_candidate(
+                cid,
+                cmod,
+                baseline_model=bmod,
+                example_input=inp,
+                backend=backend_v,
+                warmup=warmup_v,
+                iters=iters_v,
+                flush_l2=flush_l2_v,
+                allow_shared_gpu=allow_shared_v,
+                check_parity=check_parity_v,
+                seed=seed_raw,
+                ptx_source=ptx_s,
+                ptxas_log=ptxas_s,
+                ncu_csv=ncu_v,
+                sass_dump=sass_v,
+                inductor_cache=ind_c,
+                notes=notes_val,
+                force_skip_prune=skip_prune_v,
+                gpu_override=gpu_override_obj,
+                baseline_source_sha256=_baseline_spec_source_sha256(base_spec),
+            )
+
+    if name == "proofline_locate_error":
+        from .error_locator import locate_operator_error
+        from .subcommands import _isolated_rng_context_for_autoloop, _seed_all_rngs_for_init
+
+        allowed_e = {"baseline", "candidate", "input_spec", "dtype", "backend", "rtol", "atol", "seed", "eval_mode", "ptx_source"}
+        unk_e = set(args.keys()) - allowed_e
+        if unk_e:
+            raise ValueError(f"unknown argument(s) for proofline_locate_error: {', '.join(sorted(unk_e))}")
+        base_spec = _req_nonempty_str(args, "baseline")
+        cand_spec = _req_nonempty_str(args, "candidate")
+        inp_s = _req_nonempty_str(args, "input_spec")
+        dtype_s = _req_nonempty_str(args, "dtype", "bf16")
+        seed_raw = _req_strict_int(args, "seed", 0, min_val=0, max_val=(2**63 - 1))
+        eval_m = _req_strict_bool(args, "eval_mode", True)
+        rtol_v = _req_strict_float(args, "rtol", 0.0, min_val=0.0) if "rtol" in args else None
+        atol_v = _req_strict_float(args, "atol", 0.0, min_val=0.0) if "atol" in args else None
+        if "backend" not in args:
+            backend_v = None
+        else:
+            backend_raw = args["backend"]
+            if not isinstance(backend_raw, str):
+                raise ValueError("backend must be one of 'cuda', 'cpu', 'mps', or 'cuda:<idx>'")
+            bs = backend_raw.strip().lower()
+            if bs in ("cuda", "cpu", "mps"):
+                backend_v = bs
+            elif bs.startswith("cuda:") and bs.split(":", 1)[1].isdigit():
+                backend_v = f"cuda:{int(bs.split(':', 1)[1])}"
+            else:
+                raise ValueError("backend must be one of 'cuda', 'cpu', 'mps', or 'cuda:<idx>'")
+        if "ptx_source" not in args:
+            ptx_e = None
+        else:
+            ptx_raw = args["ptx_source"]
+            if not isinstance(ptx_raw, str) or not ptx_raw.strip():
+                raise ValueError("ptx_source must be a non-empty string if provided")
+            ptx_strip = ptx_raw.strip()
+            ptx_e = ptx_strip if ("\n" not in ptx_raw and "\r" not in ptx_raw and os.path.isfile(ptx_strip)) else ptx_raw
+        with _isolated_rng_context_for_autoloop(seed_raw):
+            inp = parse_input_spec(inp_s, default_dtype=dtype_s)
+            _seed_all_rngs_for_init(seed_raw)
+            _lb, bmod = _instantiate_model(base_spec, meta_init=False)
+            _seed_all_rngs_for_init(seed_raw)
+            _lc, cmod = _instantiate_model(cand_spec, meta_init=False)
+            return locate_operator_error(
+                bmod,
+                cmod,
+                inp,
+                dtype=dtype_s,
+                backend=backend_v,
+                rtol=rtol_v,
+                atol=atol_v,
+                eval_mode=eval_m,
+                seed=seed_raw,
+                ptx_source=ptx_e,
+            )
+
     raise KeyError(f"unknown tool: {name}")
 
 
@@ -1636,10 +2196,13 @@ def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
             "error": {"code": -32600, "message": "Invalid Request: 'method' must be a non-empty string"},
         }
 
-    if not has_id or (req_id is None and method.startswith("notifications/")):
+    is_notification = not has_id
+    if method.startswith("notifications/") and (is_notification or req_id is None):
         return None
 
     if "params" in msg and not isinstance(msg["params"], dict):
+        if is_notification:
+            return None
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -1648,6 +2211,8 @@ def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
     params: dict[str, Any] = msg.get("params") or {}
 
     if method == "initialize":
+        if is_notification:
+            return None
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -1659,26 +2224,36 @@ def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
         }
 
     if method == "ping":
+        if is_notification:
+            return None
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
+        if is_notification:
+            return None
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
 
     if method == "tools/call":
         tname = params.get("name")
         if not isinstance(tname, str) or not tname.strip():
+            if is_notification:
+                return None
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32602, "message": "Invalid params: 'name' must be a non-empty string"},
             }
         if "arguments" in params and not isinstance(params["arguments"], dict):
+            if is_notification:
+                return None
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32602, "message": "Invalid params: 'arguments' must be an object"},
             }
         if tname not in {t["name"] for t in MCP_TOOLS}:
+            if is_notification:
+                return None
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1688,6 +2263,8 @@ def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 res = _execute_tool(tname, targs)
+            if is_notification:
+                return None
             is_err = bool(isinstance(res, dict) and res.get("trace_error"))
             text = json.dumps(res, indent=2, ensure_ascii=False, default=str, allow_nan=False)
             return {
@@ -1699,6 +2276,8 @@ def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
                 },
             }
         except (Exception, SystemExit) as exc:
+            if is_notification:
+                return None
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1707,6 +2286,9 @@ def handle_mcp_message(msg: Any) -> dict[str, Any] | None:
                     "isError": True,
                 },
             }
+
+    if is_notification:
+        return None
 
     return {
         "jsonrpc": "2.0",
@@ -1733,29 +2315,88 @@ def serve_mcp_stdio() -> None:
             stdout_buf.write(raw + b"\n")
         stdout_buf.flush()
 
+    max_content_length = 32 * 1024 * 1024
+    max_header_line_bytes = 64 * 1024
+
     while True:
-        line = stdin_buf.readline()
+        line = stdin_buf.readline(max_content_length + 1)
         if not line:
+            break
+        if len(line) > max_content_length:
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32600,
+                        "message": f"Invalid Request: line exceeds maximum ({max_content_length} bytes); closing framing stream",
+                    },
+                }
+            )
             break
         stripped = line.strip()
         if not stripped:
             continue
         if stripped.lower().startswith(b"content-length:"):
             use_content_length = True
+            if len(line) > max_header_line_bytes:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": f"Invalid Request: header line exceeds maximum ({max_header_line_bytes} bytes); closing framing stream",
+                        },
+                    }
+                )
+                break
             try:
                 length = int(stripped.split(b":", 1)[1].strip())
             except ValueError as exc:
+                hdr_overflow = False
                 while True:
-                    h = stdin_buf.readline()
+                    h = stdin_buf.readline(max_header_line_bytes + 1)
+                    if len(h) > max_header_line_bytes:
+                        hdr_overflow = True
+                        break
                     if not h or h in (b"\r\n", b"\n"):
                         break
+                if hdr_overflow:
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": f"Invalid Request: header line exceeds maximum ({max_header_line_bytes} bytes); closing framing stream",
+                            },
+                        }
+                    )
+                    break
                 _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
                 continue
             # Drain remaining header lines until blank line
+            hdr_overflow = False
             while True:
-                h = stdin_buf.readline()
+                h = stdin_buf.readline(max_header_line_bytes + 1)
+                if len(h) > max_header_line_bytes:
+                    hdr_overflow = True
+                    break
                 if not h or h in (b"\r\n", b"\n"):
                     break
+            if hdr_overflow:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": f"Invalid Request: header line exceeds maximum ({max_header_line_bytes} bytes); closing framing stream",
+                        },
+                    }
+                )
+                break
             if length < 0:
                 _send(
                     {
@@ -1765,13 +2406,54 @@ def serve_mcp_stdio() -> None:
                     }
                 )
                 continue
-            body = stdin_buf.read(length)
+            if length == 0:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": "Parse error: empty Content-Length body"},
+                    }
+                )
+                continue
+            if length > max_content_length:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32600,
+                            "message": f"Invalid Request: Content-Length ({length}) exceeds maximum ({max_content_length}); closing framing stream",
+                        },
+                    }
+                )
+                break
+            try:
+                body = stdin_buf.read(length)
+            except (OverflowError, MemoryError, OSError) as exc:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": f"Invalid Request: failed reading body ({type(exc).__name__}: {exc})"},
+                    }
+                )
+                continue
             if not body:
                 break
         else:
             body = stripped
+        def _parse_finite_json_float(tok: str) -> float:
+            fv = float(tok)
+            if not math.isfinite(fv):
+                raise ValueError(f"Non-finite JSON float literal {tok!r} is not allowed")
+            return fv
+
         try:
-            msg = json.loads(body.decode("utf-8"), parse_constant=_reject_nonfinite_json)
+            msg = json.loads(
+                body.decode("utf-8"),
+                parse_constant=_reject_nonfinite_json,
+                parse_float=_parse_finite_json_float,
+            )
         except Exception as exc:
             _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
             continue

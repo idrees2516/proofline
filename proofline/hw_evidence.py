@@ -10383,7 +10383,7 @@ def reconcile_hardware_evidence(
                     "matched_kernel": ncu_kname,
                     "launch_seq": nk.get("launch_seq"),
                     "predicted": smem_pred_label,
-                    "observed": f"ld={bc_ld}, st={bc_st}{tot_note_pos} (coverage={derived_bc_cov}{static_note})",
+                    "observed": f"bank_conflicts ld={bc_ld}, st={bc_st}{tot_note_pos} (coverage={derived_bc_cov}{static_note})",
                     "action": (
                         "Non-zero kernel-wide SMEM bank conflicts observed; inspect whether conflicts originate in swizzled tile accesses or unrelated SMEM buffers."
                         if has_swizzle_diag_only
@@ -10418,7 +10418,7 @@ def reconcile_hardware_evidence(
                     "matched_kernel": ncu_kname,
                     "launch_seq": nk.get("launch_seq"),
                     "predicted": smem_pred_label,
-                    "observed": f"ld=0, st=0 (complete coverage; dynamic_smem_activity_proven={smem_dynamic_activity_proven}{static_note})",
+                    "observed": f"bank_conflicts ld=0, st=0 (complete coverage; dynamic_smem_activity_proven={smem_dynamic_activity_proven}{static_note})",
                     "action": act_bc0,
                 },
                 ("zero", st_bc0, smem_dynamic_activity_proven),

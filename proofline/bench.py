@@ -28,9 +28,12 @@ import builtins
 import collections
 import contextlib
 import copy
+import dataclasses
 import dis
+import enum
 import functools
 import hashlib
+import operator
 import json
 import math
 import random
@@ -40,6 +43,7 @@ import sys
 import time
 import types
 import weakref
+from decimal import Decimal
 from fractions import Fraction
 from typing import Any, Callable
 
@@ -11251,10 +11255,11 @@ def _collect_module_alias_topology(
                 ob_dt = norm_float_dtype if ob.is_floating_point() else str(ob.dtype)
             else:
                 ob_dt = "__float__" if ob.is_floating_point() else str(ob.dtype)
+            ob_is_strided = ob.layout == torch.strided
             base_meta: tuple[Any, ...] = (
                 tuple(ob.shape),
-                tuple(ob.stride()),
-                int(ob.storage_offset()),
+                tuple(ob.stride()) if ob_is_strided else (str(ob.layout),),
+                int(ob.storage_offset()) if ob_is_strided else None,
                 ob_dt,
                 ob_cap,
                 bool(type(ob) is nn.Parameter),
@@ -11264,14 +11269,15 @@ def _collect_module_alias_topology(
             )
         else:
             base_meta = ()
+        t_is_strided = t.layout == torch.strided
         base_d: tuple[Any, ...] = (
             seen_obj[oid],
             st_i,
             bool(t._base is not None),
             seen_base[bid],
             tuple(t.shape),
-            tuple(t.stride()),
-            int(t.storage_offset()),
+            tuple(t.stride()) if t_is_strided else (str(t.layout),),
+            int(t.storage_offset()) if t_is_strided else None,
             bool(type(t) is nn.Parameter),
             bool(t.requires_grad),
             bool(t.is_conj()),
@@ -11721,6 +11727,11 @@ _EXACT_IMMUTABLE_SCALAR_TYPES = frozenset(
         complex,
         str,
         bytes,
+        range,
+        type(Ellipsis),
+        type(NotImplemented),
+        Fraction,
+        Decimal,
         torch.dtype,
         torch.device,
         torch.layout,
@@ -11730,8 +11741,9 @@ _EXACT_IMMUTABLE_SCALAR_TYPES = frozenset(
 
 
 def _is_exact_immutable_scalar(val: Any) -> bool:
-    """Exact-class scalar allowlist rejecting primitive subclasses like `StatefulInt(int)` (kills R8 P1-01!)."""
-    return type(val) in _EXACT_IMMUTABLE_SCALAR_TYPES
+    """Exact-class scalar allowlist rejecting primitive subclasses like `StatefulInt(int)` (kills R8 P1-01!) via identity-only `is` checks."""
+    t = type(val)
+    return any(t is allowed for allowed in _EXACT_IMMUTABLE_SCALAR_TYPES)
 
 
 _SAFE_COPY_PROTOCOL_MODULES = (
@@ -11846,9 +11858,62 @@ _NN_INTERNAL_DICT_KEYS = frozenset(
 )
 
 
+_UNSAFE_BUILTIN_ESCAPE_OBJS: tuple[Any, ...] = (
+    eval,
+    exec,
+    compile,
+    __import__,
+    open,
+    input,
+    breakpoint,
+    setattr,
+    delattr,
+    vars,
+    globals,
+    locals,
+    operator.setitem,
+    operator.delitem,
+    operator.attrgetter,
+    operator.methodcaller,
+)
+_UNSAFE_BUILTIN_ESCAPE_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "open",
+        "input",
+        "breakpoint",
+        "setattr",
+        "delattr",
+        "vars",
+        "globals",
+        "locals",
+        "setitem",
+        "delitem",
+        "attrgetter",
+        "methodcaller",
+        "__getattribute__",
+        "__setattr__",
+        "__delattr__",
+        "__subclasses__",
+    }
+)
+
+
 def _is_safe_unbound_builtin(val: Any) -> bool:
-    """Only builtins unbound or bound to trusted stdlib/torch modules or trusted immutable types are immutable (kills R6 P0-03 & R8 P0-03/04!)."""
+    """Only pure side-effect-free builtins unbound or bound to trusted stdlib/torch modules or trusted immutable types are immutable (kills R6 P0-03, R8 P0-03/04 & R52 P0!)."""
     if not isinstance(val, (types.BuiltinFunctionType, types.BuiltinMethodType)):
+        return False
+    for bad_b in _UNSAFE_BUILTIN_ESCAPE_OBJS:
+        if val is bad_b:
+            return False
+    try:
+        b_name = object.__getattribute__(val, "__name__")
+    except Exception:
+        b_name = None
+    if isinstance(b_name, str) and (b_name in _UNSAFE_BUILTIN_ESCAPE_NAMES or b_name in _UNSAFE_GLOBAL_STATE_MUTATOR_ATTRS):
         return False
     b_self = getattr(val, "__self__", None)
     if b_self is None:
@@ -12105,6 +12170,70 @@ def _collect_orig_mutable_ids(
         _collect_orig_mutable_ids(av, out, out_st_keys, seen)
 
 
+_SAFE_ENUM_INTERNAL_ATTRS = frozenset(
+    {
+        "__module__",
+        "__doc__",
+        "__qualname__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__annotations__",
+        "__dict__",
+        "__weakref__",
+        "__new__",
+        "__format__",
+        "__members__",
+        "_generate_next_value_",
+        "_new_member_",
+        "_use_args_",
+        "_member_names_",
+        "_member_map_",
+        "_value2member_map_",
+        "_unhashable_values_",
+        "_unhashable_values_map_",
+        "_member_type_",
+        "_value_repr_",
+        "_all_bits_",
+        "_flag_mask_",
+        "_singles_mask_",
+        "_inverted_",
+        "_boundary_",
+    }
+)
+
+
+def _is_clean_immutable_enum_member(val: Any) -> bool:
+    if not (isinstance(val, enum.Enum) and not callable(val)):
+        return False
+    cls_e = type(val)
+    if type(cls_e) is not enum.EnumType:
+        return False
+    if not _is_exact_immutable_scalar(getattr(val, "_value_", None)):
+        return False
+    ed = getattr(val, "__dict__", None)
+    if not isinstance(ed, dict):
+        return False
+    if not all(
+        (ek == "__objclass__" and ev is cls_e)
+        or (type(ek) is str and _is_exact_immutable_scalar(ev))
+        for ek, ev in _static_dict_items(ed)
+    ):
+        return False
+    for base in cls_e.__mro__:
+        if base in (object, enum.Enum, enum.IntEnum, enum.Flag, enum.IntFlag, int, str) or base.__module__ == "enum":
+            continue
+        for ck, cv in base.__dict__.items():
+            if ck in _SAFE_ENUM_INTERNAL_ATTRS:
+                continue
+            if isinstance(cv, cls_e):
+                if not _is_exact_immutable_scalar(getattr(cv, "_value_", None)):
+                    return False
+                continue
+            if not _is_exact_immutable_scalar(cv):
+                return False
+    return True
+
+
 def _is_strictly_immutable(val: Any, _seen: set[int] | None = None) -> bool:
     """Strict transitive immutability check (rejects arbitrary user classes/modules, primitive subclasses, AND tuple/frozenset subclasses; kills R8 P0-03/04, P1-01, P2-04!)."""
     seen = _seen if _seen is not None else set()
@@ -12114,6 +12243,8 @@ def _is_strictly_immutable(val: Any, _seen: set[int] | None = None) -> bool:
     seen.add(oid)
     if _is_exact_immutable_scalar(val):
         return True
+    if _is_clean_immutable_enum_member(val):
+        return True
     if isinstance(val, types.ModuleType):
         return _is_trusted_module_obj(val)
     if isinstance(val, type):
@@ -12121,7 +12252,7 @@ def _is_strictly_immutable(val: Any, _seen: set[int] | None = None) -> bool:
     if isinstance(val, (types.BuiltinFunctionType, types.BuiltinMethodType)):
         return _is_safe_unbound_builtin(val)
     # Only EXACT tuple/frozenset (subclasses can carry mutable __dict__ or writable __slots__! Kills R8 P2-04)
-    if type(val) in (tuple, frozenset):
+    if type(val) is tuple or type(val) is frozenset:
         return all(_is_strictly_immutable(v, seen) for v in val)
     return False
 
@@ -12220,6 +12351,55 @@ def _serialize_np_dtype_metadata_safe(
         active.discard(did)
 
 
+def _safe_type_mro(cls_obj: type) -> tuple[type, ...]:
+    """Read `cls_obj.__mro__` directly via `type.__getattribute__` without invoking custom metaclass `__getattribute__`."""
+    try:
+        return tuple(type.__getattribute__(cls_obj, "__mro__"))
+    except Exception:
+        return ()
+
+
+def _safe_type_dict(cls_obj: type) -> Any:
+    """Read `cls_obj.__dict__` directly via `type.__getattribute__` without invoking custom metaclass `__getattribute__`."""
+    try:
+        d = type.__getattribute__(cls_obj, "__dict__")
+        return d if isinstance(d, (dict, types.MappingProxyType)) else {}
+    except Exception:
+        return {}
+
+
+def _static_cls_attr(cls_obj: type, name: str, default: Any = None) -> Any:
+    """Look up `name` statically across `cls_obj.__mro__` without invoking custom metaclass `__getattribute__` or `__getattr__`."""
+    for base in _safe_type_mro(cls_obj):
+        bd = _safe_type_dict(base)
+        if name in bd:
+            return bd[name]
+    return default
+
+
+def _has_custom_metaclass_getattribute(cls_obj: type) -> bool:
+    """Return True iff `cls_obj` (or any base in its MRO) has a metaclass defining custom `__getattribute__` or `__getattr__`."""
+    for base in _safe_type_mro(cls_obj):
+        meta = type(base)
+        if meta is type:
+            continue
+        if type(meta) is not type:
+            return True
+        meta_mro = _safe_type_mro(meta)
+        for mb in meta_mro:
+            md = _safe_type_dict(mb)
+            if "__getattr__" in md:
+                return True
+        for mb in meta_mro:
+            md = _safe_type_dict(mb)
+            if "__getattribute__" in md:
+                ga_fn = md["__getattribute__"]
+                if ga_fn is not type.__getattribute__ and ga_fn is not object.__getattribute__:
+                    return True
+                break
+    return False
+
+
 def _instance_has_custom_copy_hooks(obj: Any) -> bool:
     """Statically detect instance-level copy/pickle hooks in `__dict__` or slots WITHOUT invoking descriptors or user code (kills R8 P1-02, R10 P1-08 & R11 P2-01!)."""
     d = _static_instance_dict(obj)
@@ -12228,11 +12408,12 @@ def _instance_has_custom_copy_hooks(obj: Any) -> bool:
             if type(k_d) is str and k_d in _COPY_PROTOCOL_HOOKS:
                 return True
     seen_descs: set[int] = set()
-    for cls in type(obj).__mro__:
+    for cls in _safe_type_mro(type(obj)):
         if cls is object or cls in _INTERNAL_MEMBER_DESCRIPTOR_CLASSES:
             continue
+        cls_d = _safe_type_dict(cls)
         for h in _COPY_PROTOCOL_HOOKS:
-            desc = cls.__dict__.get(h)
+            desc = cls_d.get(h)
             if isinstance(desc, types.MemberDescriptorType) and id(desc) not in seen_descs:
                 seen_descs.add(id(desc))
                 try:
@@ -12259,10 +12440,10 @@ def _collect_module_slot_state(mod: nn.Module) -> list[tuple[Any, ...]]:
     for m_idx, subm in enumerate(_collect_all_reachable_modules(mod)):
         seen_descs: set[int] = set()
         mod_slots: list[tuple[Any, ...]] = []
-        for cls in type(subm).__mro__:
+        for cls in _safe_type_mro(type(subm)):
             if cls is object or cls in _INTERNAL_MEMBER_DESCRIPTOR_CLASSES:
                 continue
-            for attr_name, desc in sorted(cls.__dict__.items(), key=lambda kv: kv[0]):
+            for attr_name, desc in sorted(_safe_type_dict(cls).items(), key=lambda kv: kv[0]):
                 if not isinstance(desc, types.MemberDescriptorType) or id(desc) in seen_descs:
                     continue
                 seen_descs.add(id(desc))
@@ -12281,10 +12462,10 @@ def _class_has_shadowed_slots(cls: type) -> bool:
     """Detect shadowed inherited `__slots__` across MRO where Python's default deepcopy (`__getstate__` dict) silently drops parent slot values."""
     seen_slot_names: set[str] = set()
     seen_desc_ids: set[int] = set()
-    for base in cls.__mro__:
+    for base in _safe_type_mro(cls):
         if base is object:
             continue
-        for attr_name, desc in base.__dict__.items():
+        for attr_name, desc in _safe_type_dict(base).items():
             if not isinstance(desc, types.MemberDescriptorType):
                 continue
             did = id(desc)
@@ -12299,14 +12480,43 @@ def _class_has_shadowed_slots(cls: type) -> bool:
 
 def _class_has_custom_copy_hooks(cls: type, *, is_nn_module: bool = False) -> bool:
     """Check ALL 7 copy/pickle hooks (`__deepcopy__`, `__getstate__`, `__setstate__`, `__reduce__`, `__reduce_ex__`, `__getnewargs__`, `__getnewargs_ex__`) AND shadowed inherited slots on `cls` (kills R7 P0-02, P0-04, P1-02, P1-03!)."""
-    if cls in _EXACT_SAFE_COPY_TYPES:
+    if any(cls is safe_t for safe_t in _EXACT_SAFE_COPY_TYPES):
         return False
+    if _has_custom_metaclass_getattribute(cls):
+        return True
     if _class_has_shadowed_slots(cls):
         return True
-    cls_mod = str(getattr(cls, "__module__", "") or "")
-    is_namedtuple = issubclass(cls, tuple) and hasattr(cls, "_fields")
+    ga_cls = None
+    for b_ga in _safe_type_mro(cls):
+        bd_ga = _safe_type_dict(b_ga)
+        if "__getattr__" in bd_ga:
+            if not (b_ga is nn.Module and bd_ga["__getattr__"] is nn.Module.__getattr__):
+                return True
+        if ga_cls is None and "__getattribute__" in bd_ga:
+            ga_cls = bd_ga["__getattribute__"]
+    if ga_cls is not None and ga_cls is not object.__getattribute__:
+        if isinstance(ga_cls, types.WrapperDescriptorType):
+            owner_ga = getattr(ga_cls, "__objclass__", None)
+            try:
+                owner_ga_mod = str(type.__getattribute__(owner_ga, "__module__") or "") if isinstance(owner_ga, type) else ""
+            except Exception:
+                owner_ga_mod = ""
+            if not (
+                _is_safe_std_module(owner_ga_mod)
+                or (isinstance(owner_ga, type) and issubclass(owner_ga, torch.Tensor))
+                or owner_ga_mod in ("builtins", "collections", "_collections", "decimal", "fractions", "functools", "numpy", "torch", "torch.nn", "torch.nn.modules.module", "torch.nn.parameter", "re", "weakref")
+                or owner_ga_mod.startswith("numpy.")
+            ):
+                return True
+        else:
+            return True
+    try:
+        cls_mod = str(type.__getattribute__(cls, "__module__") or "")
+    except Exception:
+        cls_mod = ""
+    is_namedtuple = issubclass(cls, tuple) and _static_cls_attr(cls, "_fields", None) is not None
     for h in _COPY_PROTOCOL_HOOKS:
-        fn = getattr(cls, h, None)
+        fn = _static_cls_attr(cls, h, None)
         if fn is None:
             continue
         if fn in _BUILTIN_SAFE_COPY_HOOK_IMPLS[h]:
@@ -12315,7 +12525,7 @@ def _class_has_custom_copy_hooks(cls: type, *, is_nn_module: bool = False) -> bo
         if is_nn_module:
             if h == "__deepcopy__":
                 return True
-            if fn is getattr(nn.Module, h, None) or fn_mod.startswith("torch.nn."):
+            if fn is _static_cls_attr(nn.Module, h, None) or fn_mod.startswith("torch.nn."):
                 continue
             return True
         if is_namedtuple and h == "__getnewargs__" and fn_mod == "collections":
@@ -12343,7 +12553,7 @@ def _has_custom_copy_protocol(obj: Any, _seen: set[int] | None = None) -> bool:
         return True
     if torch.is_tensor(obj):
         # Exact Tensor/Parameter allowlist ONLY, reject custom Python instance attrs/slots AND non-None `.grad` (silently dropped on deepcopy/cast! Kills R8 P1-01, R10 P1-10 & R15 P0-03!)
-        if type(obj) not in (torch.Tensor, nn.Parameter):
+        if type(obj) is not torch.Tensor and type(obj) is not nn.Parameter:
             return True
         if _object_has_custom_instance_attrs_or_slots(obj):
             return True
@@ -12359,6 +12569,8 @@ def _has_custom_copy_protocol(obj: Any, _seen: set[int] | None = None) -> bool:
             return True
         if isinstance(obj, np_mod_c.ndarray) and obj.dtype.hasobject:
             return any(_has_custom_copy_protocol(el, seen) for el in _iter_numpy_object_elements(obj))
+        if isinstance(obj, np_mod_c.void) and obj.dtype.names and obj.dtype.hasobject:
+            return any(_has_custom_copy_protocol(obj[fn], seen) for fn in obj.dtype.names)
         return False
     if isinstance(obj, types.FunctionType):
         return False
@@ -12376,7 +12588,7 @@ def _has_custom_copy_protocol(obj: Any, _seen: set[int] | None = None) -> bool:
         for reg_name in ("_modules", "_parameters", "_buffers", *_HOOK_DICT_ATTRS):
             reg = _static_module_registry(obj, reg_name)
             if reg is not None:
-                if type(reg) not in (dict, collections.OrderedDict) or _instance_has_custom_copy_hooks(reg):
+                if (type(reg) is not dict and type(reg) is not collections.OrderedDict) or _instance_has_custom_copy_hooks(reg):
                     return True
         np_set = _static_module_registry(obj, "_non_persistent_buffers_set")
         if np_set is not None:
@@ -12403,14 +12615,14 @@ def _has_custom_copy_protocol(obj: Any, _seen: set[int] | None = None) -> bool:
         return False
 
     # Check copy protocol on container subclasses & custom objects FIRST — NEVER skip to elements before checking `type(obj)`!
-    if cls not in _EXACT_SAFE_COPY_TYPES:
+    if not any(cls is safe_t for safe_t in _EXACT_SAFE_COPY_TYPES):
         if _class_has_custom_copy_hooks(cls, is_nn_module=False):
             return True
 
     if isinstance(obj, (tuple, list, set, frozenset, collections.deque)):
         if any(_has_custom_copy_protocol(v, seen) for v in _static_seq_iter(obj)):
             return True
-        if cls not in _EXACT_STD_SEQ_CONTAINERS:
+        if not any(cls is seq_t for seq_t in _EXACT_STD_SEQ_CONTAINERS):
             for _, av in _iter_instance_attr_items(obj, skip_nn_internal=False):
                 if _has_custom_copy_protocol(av, seen):
                     return True
@@ -12421,7 +12633,7 @@ def _has_custom_copy_protocol(obj: Any, _seen: set[int] | None = None) -> bool:
                 return True
         if any(_has_custom_copy_protocol(k, seen) or _has_custom_copy_protocol(v, seen) for k, v in _static_dict_items(obj)):
             return True
-        if cls not in _EXACT_STD_DICT_CONTAINERS:
+        if not any(cls is dct_t for dct_t in _EXACT_STD_DICT_CONTAINERS):
             for _, av in _iter_instance_attr_items(obj, skip_nn_internal=False):
                 if _has_custom_copy_protocol(av, seen):
                     return True
@@ -12476,18 +12688,54 @@ _SAFE_NON_CALLABLE_CLASS_DUNDERS = frozenset(
         "__type_params__",
         "__abstractmethods__",
         "__abc_impl",
+        "__slotnames__",
+        "__dataclass_fields__",
+        "__dataclass_params__",
     }
 )
 _UNSAFE_SHARED_META_ATTRS = frozenset(
     {
+        "__builtins__",
         "__dict__",
         "__annotations__",
+        "__slotnames__",
+        "__dataclass_fields__",
+        "__dataclass_params__",
+        "_member_names_",
+        "_member_map_",
+        "_value2member_map_",
+        "_unhashable_values_",
+        "_unhashable_values_map_",
         "__func__",
         "__globals__",
         "__closure__",
         "__defaults__",
         "__kwdefaults__",
         "__code__",
+        "__getattribute__",
+        "__getattr__",
+        "__subclasses__",
+        "__loader__",
+        "__spec__",
+        "__all__",
+        "__traceback__",
+        "__context__",
+        "__cause__",
+        "gi_frame",
+        "gi_code",
+        "cr_frame",
+        "cr_code",
+        "ag_frame",
+        "ag_code",
+        "f_globals",
+        "f_locals",
+        "f_builtins",
+        "f_back",
+        "f_code",
+        "f_trace",
+        "tb_frame",
+        "tb_next",
+        "cell_contents",
     }
 )
 _UNSAFE_GLOBAL_STATE_MUTATOR_ATTRS = frozenset(
@@ -12505,6 +12753,10 @@ _UNSAFE_GLOBAL_STATE_MUTATOR_ATTRS = frozenset(
         "set_autocast_cache_enabled",
         "use_deterministic_algorithms",
         "set_deterministic_debug_mode",
+        "methodcaller",
+        "attrgetter",
+        "setitem",
+        "delitem",
         "set_rng_state",
         "manual_seed",
         "manual_seed_all",
@@ -12529,6 +12781,12 @@ _UNSAFE_GLOBAL_STATE_MUTATOR_ATTRS = frozenset(
         "filterwarnings",
         "simplefilter",
         "resetwarnings",
+        "_getframe",
+        "_current_frames",
+        "exc_info",
+        "get_referrers",
+        "get_referents",
+        "get_objects",
     }
 )
 _CALL_OPNAMES = frozenset({"CALL", "CALL_KW", "CALL_FUNCTION", "CALL_FUNCTION_KW", "CALL_FUNCTION_EX", "CALL_METHOD"})
@@ -12536,14 +12794,14 @@ _CALL_OPNAMES = frozenset({"CALL", "CALL_KW", "CALL_FUNCTION", "CALL_FUNCTION_KW
 
 def _is_safe_type_annotation(val: Any, _seen: set[int] | None = None) -> bool:
     """Strictly validate that a type annotation / generic metadata entry contains NO mutable containers or mutable user state (kills R12 P0-04!)."""
-    if val is None or val is Ellipsis or type(val) in (str, int, float, bool, bytes) or isinstance(val, type):
+    if val is None or val is Ellipsis or any(type(val) is t for t in (str, int, float, bool, bytes)) or isinstance(val, type):
         return True
     seen = _seen if _seen is not None else set()
     vid = id(val)
     if vid in seen:
         return True
     seen.add(vid)
-    if type(val) in (tuple, frozenset):
+    if type(val) is tuple or type(val) is frozenset:
         return all(_is_safe_type_annotation(x, seen) for x in val)
     if isinstance(val, (types.GenericAlias, getattr(types, "UnionType", ()))):
         args = getattr(val, "__args__", ())
@@ -12598,15 +12856,67 @@ def _is_safe_class_metadata_dunder(attr_name: str, attr_val: Any) -> bool:
         return type(attr_val) is tuple and all(_is_safe_type_annotation(x) for x in attr_val)
     if attr_name == "__annotations__":
         return _is_safe_annotations_dict(attr_val)
+    if attr_name == "__slotnames__":
+        return type(attr_val) is list and all(type(x) is str for x in attr_val)
+    if attr_name == "__dataclass_params__":
+        return type(attr_val).__name__ == "_DataclassParams" and type(attr_val).__module__ == "dataclasses"
+    if attr_name == "__dataclass_fields__":
+        if type(attr_val) is not dict:
+            return False
+        for fk, fv in _static_dict_items(attr_val):
+            if type(fk) is not str or type(fv) is not dataclasses.Field:
+                return False
+            if fv.default is not dataclasses.MISSING and not _is_strictly_immutable(fv.default):
+                return False
+            if fv.default_factory is not dataclasses.MISSING:
+                return False
+            if not _is_safe_type_annotation(fv.type):
+                return False
+            meta = getattr(fv, "metadata", None)
+            if meta is not None:
+                if not isinstance(meta, (dict, types.MappingProxyType)):
+                    return False
+                if not all(type(mk) is str and _is_strictly_immutable(mv) for mk, mv in meta.items()):
+                    return False
+        return True
+    return False
+
+
+def _is_genuine_std_function(fn: Any) -> bool:
+    raw = fn.__func__ if isinstance(fn, (classmethod, staticmethod)) else fn
+    if not isinstance(raw, types.FunctionType):
+        return False
+    mod_name = str(getattr(raw, "__module__", "") or "")
+    mod_obj = sys.modules.get(mod_name) if _is_safe_std_module(mod_name) else None
+    return bool(
+        mod_obj is not None
+        and _is_trusted_module_obj(mod_obj)
+        and getattr(raw, "__globals__", None) is vars(mod_obj)
+    )
+
+
+def _is_safe_torch_class_attr(attr_name: str, attr_val: Any) -> bool:
+    if attr_name == "__constants__":
+        return isinstance(attr_val, (list, tuple)) and all(type(x) is str for x in attr_val)
+    if attr_name == "__annotations__":
+        return _is_safe_annotations_dict(attr_val)
+    if attr_name == "T_destination":
+        return type(attr_val).__name__ == "TypeVar" and type(attr_val).__module__ == "typing"
+    if attr_name in ("dump_patches", "call_super_init", "training"):
+        return type(attr_val) is bool
+    if attr_name in ("_parameters", "_buffers", "_modules"):
+        return attr_val is None or isinstance(attr_val, (types.GetSetDescriptorType, types.MemberDescriptorType))
     return False
 
 
 def _inspect_fn_unisolated_and_writes(
     fn: Any,
     owner_cls: type | None,
-    _seen: dict[tuple[int, bool], tuple[bool, bool]] | None = None,
+    _seen: dict[tuple[int, bool, bool], tuple[bool, bool]] | None = None,
     *,
     allow_input_param_writes: bool = False,
+    allow_freevar_cell_writes: bool = False,
+    _cls_seen: set[int] | None = None,
 ) -> tuple[bool, bool]:
     """Return `(unisolated, does_attr_write)` auditing function attrs, annotations, closures, defaults, globals, shared metadata escapes, AND non-entrypoint param attr writes (kills R16 P0-06!)."""
     is_classmethod = isinstance(fn, classmethod)
@@ -12625,7 +12935,7 @@ def _inspect_fn_unisolated_and_writes(
         # Fail closed on non-function callables/descriptors (e.g. `forward = SharedForward()` or `staticmethod(SharedForward())`; kills R12 P0-02!)
         return True, True
     seen = _seen if _seen is not None else {}
-    fid_key = (id(fn), bool(allow_input_param_writes))
+    fid_key = (id(fn), bool(allow_input_param_writes), bool(allow_freevar_cell_writes))
     if fid_key in seen:
         return seen[fid_key]
     seen[fid_key] = (False, False)
@@ -12639,6 +12949,7 @@ def _inspect_fn_unisolated_and_writes(
         seen[fid_key] = (True, True)
         return True, True
 
+    has_user_class_closure = False
     if fn.__closure__ is not None:
         freevars = fn.__code__.co_freevars
         for vname, cell in zip(freevars, fn.__closure__):
@@ -12649,12 +12960,15 @@ def _inspect_fn_unisolated_and_writes(
                 return True, True
             if vname == "__class__" and owner_cls is not None and val is owner_cls:
                 continue
+            if type(val) is type and not _class_has_unisolated_state(val, _cls_seen=_cls_seen):
+                has_user_class_closure = True
+                continue
             if not _is_strictly_immutable(val):
                 seen[fid_key] = (True, True)
                 return True, True
         # Reject `nonlocal` writes (`STORE_DEREF`/`DELETE_DEREF`) targeting external freevars across nested code objects (kills R8 P0-02!)
         ext_freevars_root = set(fn.__code__.co_freevars)
-        if ext_freevars_root:
+        if ext_freevars_root and not allow_freevar_cell_writes:
             deref_stack: list[tuple[types.CodeType, set[str]]] = [(fn.__code__, ext_freevars_root)]
             while deref_stack:
                 co_d, cur_ext = deref_stack.pop()
@@ -12681,8 +12995,7 @@ def _inspect_fn_unisolated_and_writes(
                 return True, True
 
     fn_does_write = False
-    fn_mod = str(getattr(fn, "__module__", "") or "")
-    if not _is_safe_std_module(fn_mod):
+    if not _is_genuine_std_function(fn):
         fn_globs = getattr(fn, "__globals__", None)
         if isinstance(fn_globs, dict):
             code_stack: list[tuple[types.CodeType, bool]] = [(fn.__code__, is_classmethod)]
@@ -12781,6 +13094,11 @@ def _inspect_fn_unisolated_and_writes(
                     elif opn in ("LOAD_ATTR", "LOAD_METHOD") and arg in _UNSAFE_GLOBAL_STATE_MUTATOR_ATTRS:
                         seen[fid_key] = (True, True)
                         return True, True
+                    elif opn in ("LOAD_ATTR", "LOAD_METHOD") and arg in ("getattr", "setattr", "delattr", "attrgetter"):
+                        has_dyn_attr_builtin = True
+                        if arg in ("setattr", "delattr"):
+                            has_attr_write = True
+                            has_attr_write_builtin = True
                     elif opn in ("LOAD_ATTR", "LOAD_METHOD") and arg in ("__setattr__", "__delattr__"):
                         has_attr_write = True
                         has_attr_write_builtin = True
@@ -12793,11 +13111,11 @@ def _inspect_fn_unisolated_and_writes(
                         )
                         if not prev_is_super:
                             has_class_ref = True
-                    elif opn == "LOAD_GLOBAL":
+                    elif opn in ("LOAD_GLOBAL", "LOAD_NAME"):
                         gname = arg
                         if not isinstance(gname, str):
                             continue
-                        if gname in ("getattr", "setattr", "delattr"):
+                        if gname in ("getattr", "setattr", "delattr", "attrgetter"):
                             has_dyn_attr_builtin = True
                         if gname in ("setattr", "delattr"):
                             has_attr_write = True
@@ -12854,6 +13172,60 @@ def _inspect_fn_unisolated_and_writes(
                 ):
                     seen[fid_key] = (True, True)
                     return True, True
+                if has_dyn_attr_builtin:
+                    # Reject obfuscated/dynamic getattr/attrgetter (e.g. getattr(fn, '__glo' + 'bals__')) while
+                    # permitting static non-dunder literal getattr(<simple var>, 'attr'[, simple_default]).
+                    n_ins_b = len(instrs)
+                    for idx_g, ins_g in enumerate(instrs):
+                        if ins_g.opname in ("LOAD_ATTR", "LOAD_METHOD", "LOAD_GLOBAL", "LOAD_NAME", "LOAD_DEREF") and ins_g.argval in (
+                            "attrgetter",
+                            "methodcaller",
+                            "setitem",
+                            "delitem",
+                        ):
+                            seen[fid_key] = (True, True)
+                            return True, True
+                        if ins_g.opname in ("LOAD_ATTR", "LOAD_METHOD", "LOAD_GLOBAL", "LOAD_NAME", "LOAD_DEREF") and ins_g.argval == "getattr":
+                            if idx_g + 3 >= n_ins_b:
+                                seen[fid_key] = (True, True)
+                                return True, True
+                            ins_r = instrs[idx_g + 1]
+                            ins_a = instrs[idx_g + 2]
+                            if ins_r.opname not in ("LOAD_FAST", "LOAD_DEREF", "LOAD_GLOBAL", "LOAD_NAME"):
+                                seen[fid_key] = (True, True)
+                                return True, True
+                            if ins_a.opname != "LOAD_CONST" or not isinstance(ins_a.argval, str):
+                                seen[fid_key] = (True, True)
+                                return True, True
+                            a_lit = ins_a.argval
+                            if (
+                                not a_lit
+                                or a_lit.startswith("__")
+                                or a_lit in _UNSAFE_SHARED_META_ATTRS
+                                or a_lit in _UNSAFE_GLOBAL_STATE_MUTATOR_ATTRS
+                            ):
+                                seen[fid_key] = (True, True)
+                                return True, True
+                            jg = idx_g + 3
+                            exp_argc = 2
+                            if jg < n_ins_b and instrs[jg].opname in (
+                                "LOAD_CONST",
+                                "LOAD_FAST",
+                                "LOAD_DEREF",
+                                "BUILD_MAP",
+                                "BUILD_LIST",
+                                "BUILD_TUPLE",
+                            ):
+                                if instrs[jg].opname.startswith("BUILD_") and instrs[jg].arg != 0:
+                                    seen[fid_key] = (True, True)
+                                    return True, True
+                                jg += 1
+                                exp_argc = 3
+                            if jg < n_ins_b and instrs[jg].opname == "PRECALL":
+                                jg += 1
+                            if jg >= n_ins_b or instrs[jg].opname not in ("CALL", "CALL_FUNCTION") or instrs[jg].arg != exp_argc:
+                                seen[fid_key] = (True, True)
+                                return True, True
                 if has_attr_write or callee_writes_attr:
                     fn_does_write = True
                 if has_other_param_attr_write:
@@ -12869,6 +13241,7 @@ def _inspect_fn_unisolated_and_writes(
                         and (not has_dyn_attr_builtin)
                         and (not has_user_helper_ref)
                         and (not has_class_ref)
+                        and (not has_user_class_closure)
                     )
                     if other_param_ok and (fn.__defaults__ or fn.__kwdefaults__):
                         pos_names = list(co.co_varnames[: int(co.co_argcount)])
@@ -12912,13 +13285,16 @@ def _inspect_fn_unisolated_and_writes(
                 ):
                     seen[fid_key] = (True, True)
                     return True, True
-                # If a code object references a writable trusted module namespace (e.g. `torch`, `numpy`) AND performs a non-parameter attribute write, `setattr`/`delattr`, or calls a writing helper -> refuse strong isolation! (Kills R13 P0-04!)
+                # If a code object references a writable trusted module namespace (e.g. `torch`, `numpy`) AND performs a non-parameter attribute write, `setattr`/`delattr`, dynamic `getattr`/`attrgetter`, or calls a writing helper -> refuse strong isolation! (Kills R13 P0-04 & v2.1 R12b P0-01!)
                 if has_trusted_module_ref and (
                     has_non_param_attr_write
                     or has_attr_write_builtin
                     or callee_writes_attr
-                    or (has_dyn_attr_builtin and any(isinstance(cc, str) and cc in ("__setattr__", "__delattr__") for cc in co.co_consts))
+                    or has_dyn_attr_builtin
                 ):
+                    seen[fid_key] = (True, True)
+                    return True, True
+                if has_user_class_closure and has_dyn_attr_builtin:
                     seen[fid_key] = (True, True)
                     return True, True
                 # If a code object obtains a class reference AND performs attribute writes, calls a writing/user helper, or escapes the class ref into any non-type/isinstance call -> refuse strong isolation! (Kills R10 P0-04!)
@@ -12940,16 +13316,90 @@ def _fn_has_mutable_closure_or_defaults(
     _seen: set[int] | None = None,
     *,
     allow_input_param_writes: bool = False,
+    _cls_seen: set[int] | None = None,
 ) -> bool:
-    uniso, _ = _inspect_fn_unisolated_and_writes(fn, owner_cls, allow_input_param_writes=allow_input_param_writes)
+    uniso, _ = _inspect_fn_unisolated_and_writes(
+        fn, owner_cls, allow_input_param_writes=allow_input_param_writes, _cls_seen=_cls_seen
+    )
     return uniso
 
 
-def _class_has_unisolated_state(mod_cls: type, *, is_root_module: bool = False) -> bool:
-    """Check class MRO (for both `nn.Module` AND custom helper classes, including ALL callable dunder methods & class metadata content!) for mutable class-level state, shared callable objects, properties, or method attrs/closures/globals/class writes."""
-    for cls in mod_cls.__mro__:
-        if cls is object or cls is nn.Module or cls in _EXACT_SAFE_COPY_TYPES:
+def _build_safe_recursive_repr_codes() -> tuple[types.CodeType, ...]:
+    codes: list[types.CodeType] = []
+    dc_rr = getattr(dataclasses, "_recursive_repr", None)
+    if callable(dc_rr):
+        try:
+            codes.append(dc_rr(lambda self: "").__code__)
+        except Exception:
+            pass
+    try:
+        import reprlib as _reprlib
+        rl_rr = getattr(_reprlib, "recursive_repr", None)
+        if callable(rl_rr):
+            codes.append(rl_rr()(lambda self: "").__code__)
+    except Exception:
+        pass
+    return tuple(codes)
+
+
+_SAFE_RECURSIVE_REPR_CODES: tuple[types.CodeType, ...] = _build_safe_recursive_repr_codes()
+
+
+def _is_safe_dataclass_recursive_repr(fn: Any, cls: type, cls_seen: set[int]) -> bool:
+    if not (dataclasses.is_dataclass(cls) and isinstance(fn, types.FunctionType)):
+        return False
+    if fn.__code__ not in _SAFE_RECURSIVE_REPR_CODES:
+        return False
+    if fn.__defaults__ is not None or fn.__kwdefaults__ is not None:
+        return False
+    if not (set(fn.__dict__.keys()) <= {"__wrapped__"}):
+        return False
+    g = fn.__globals__
+    dc_mod = sys.modules.get("dataclasses")
+    rl_mod = sys.modules.get("reprlib")
+    valid_globals = (
+        (dc_mod is not None and _is_trusted_module_obj(dc_mod) and g is vars(dc_mod))
+        or (rl_mod is not None and _is_trusted_module_obj(rl_mod) and g is vars(rl_mod))
+    )
+    if not valid_globals:
+        return False
+    wrapped = getattr(fn, "__wrapped__", None)
+    if not isinstance(wrapped, types.FunctionType):
+        return False
+    for cell in fn.__closure__ or ():
+        try:
+            cv = cell.cell_contents
+        except ValueError:
+            return False
+        if cv is wrapped:
             continue
+        if type(cv) is set and len(cv) == 0:
+            continue
+        if type(cv) is str:
+            continue
+        return False
+    return not _fn_has_mutable_closure_or_defaults(wrapped, cls, _cls_seen=cls_seen)
+
+
+def _class_has_unisolated_state(
+    mod_cls: type,
+    *,
+    is_root_module: bool = False,
+    _cls_seen: set[int] | None = None,
+) -> bool:
+    """Check class MRO (for both `nn.Module` AND custom helper classes, including ALL callable dunder methods & class metadata content!) for mutable class-level state, shared callable objects, properties, or method attrs/closures/globals/class writes."""
+    cls_seen = _cls_seen if _cls_seen is not None else set()
+    mid = id(mod_cls)
+    if mid in cls_seen:
+        return False
+    cls_seen.add(mid)
+    if _has_custom_metaclass_getattribute(mod_cls):
+        return True
+    for cls in _safe_type_mro(mod_cls):
+        if cls is object or cls is functools.partial or cls in _EXACT_SAFE_COPY_TYPES:
+            continue
+        if _has_custom_metaclass_getattribute(cls):
+            return True
         cls_mod = str(getattr(cls, "__module__", "") or "")
         cls_mod_obj = sys.modules.get(cls_mod) if _is_safe_std_module(cls_mod) else None
         is_genuine_std_cls = False
@@ -12972,8 +13422,8 @@ def _class_has_unisolated_state(mod_cls: type, *, is_root_module: bool = False) 
                     if not isinstance(raw_fn, types.FunctionType):
                         return True
                     allow_inp_w = bool(is_root_module and getattr(mod_cls, attr_name, None) is attr_val)
-                    if not is_safe_std and _fn_has_mutable_closure_or_defaults(
-                        attr_val, cls, allow_input_param_writes=allow_inp_w
+                    if not (is_safe_std and _is_genuine_std_function(raw_fn)) and _fn_has_mutable_closure_or_defaults(
+                        attr_val, cls, allow_input_param_writes=allow_inp_w, _cls_seen=cls_seen
                     ):
                         return True
                     continue
@@ -12996,7 +13446,9 @@ def _class_has_unisolated_state(mod_cls: type, *, is_root_module: bool = False) 
             if attr_name == "__hash__" and attr_val is None:
                 continue
             if is_torch_builtin and attr_name in _SAFE_TORCH_CLASS_ATTRS:
-                continue
+                if _is_safe_torch_class_attr(attr_name, attr_val):
+                    continue
+                return True
             if is_clean_nt:
                 # Whitelist genuine standard namedtuple `_field_defaults` (with strictly immutable defaults) and `_tuplegetter`/`itemgetter` field descriptors! (Kills R11 P1-07!)
                 if attr_name == "_field_defaults" and type(attr_val) is dict and all(
@@ -13020,7 +13472,11 @@ def _class_has_unisolated_state(mod_cls: type, *, is_root_module: bool = False) 
                 raw_fn = attr_val.__func__ if isinstance(attr_val, (classmethod, staticmethod)) else attr_val
                 if not isinstance(raw_fn, types.FunctionType):
                     return True
-                if not is_safe_std and _fn_has_mutable_closure_or_defaults(attr_val, cls):
+                if attr_name == "__repr__" and _is_safe_dataclass_recursive_repr(attr_val, cls, cls_seen):
+                    continue
+                if not (is_safe_std and _is_genuine_std_function(raw_fn)) and _fn_has_mutable_closure_or_defaults(
+                    attr_val, cls, _cls_seen=cls_seen
+                ):
                     return True
                 continue
             # Audit `property` getter/setter/deleter explicitly; property subclasses & custom descriptors fail closed below! (Kills R8 P0-05)
@@ -13029,7 +13485,9 @@ def _class_has_unisolated_state(mod_cls: type, *, is_root_module: bool = False) 
                     if pfn is None:
                         continue
                     if isinstance(pfn, types.FunctionType):
-                        if not is_safe_std and _fn_has_mutable_closure_or_defaults(pfn, cls):
+                        if not (is_safe_std and _is_genuine_std_function(pfn)) and _fn_has_mutable_closure_or_defaults(
+                            pfn, cls, _cls_seen=cls_seen
+                        ):
                             return True
                     elif isinstance(pfn, (types.BuiltinFunctionType, types.BuiltinMethodType)):
                         if not _is_safe_unbound_builtin(pfn):
@@ -13060,8 +13518,14 @@ def _has_any_unisolated_reachable_class_state(
     if oid in seen:
         return False
     seen.add(oid)
-    if _is_exact_immutable_scalar(obj) or isinstance(obj, (type, types.ModuleType)) or torch.is_tensor(obj):
+    if _is_exact_immutable_scalar(obj) or torch.is_tensor(obj):
         return False
+    if isinstance(obj, types.ModuleType):
+        return not _is_trusted_module_obj(obj)
+    if isinstance(obj, type):
+        if _is_trusted_immutable_type(obj):
+            return False
+        return _class_has_unisolated_state(obj)
     np_mod_r = sys.modules.get("numpy")
     if np_mod_r is not None and isinstance(obj, (np_mod_r.ndarray, np_mod_r.generic)):
         if _np_dtype_has_unsafe_metadata(obj.dtype):
@@ -13095,6 +13559,10 @@ def _has_any_unisolated_reachable_class_state(
         if cls not in _EXACT_SAFE_COPY_TYPES and not _is_trusted_immutable_type(cls):
             if _class_has_unisolated_state(cls):
                 return True
+        if isinstance(obj, collections.defaultdict):
+            df_v = getattr(obj, "default_factory", None)
+            if df_v is not None and _has_any_unisolated_reachable_class_state(df_v, seen):
+                return True
         if any(_has_any_unisolated_reachable_class_state(k, seen) or _has_any_unisolated_reachable_class_state(v, seen) for k, v in _static_dict_items(obj)):
             return True
         if cls not in _EXACT_STD_DICT_CONTAINERS:
@@ -13106,10 +13574,17 @@ def _has_any_unisolated_reachable_class_state(
         return _fn_has_mutable_closure_or_defaults(obj, None)
     if isinstance(obj, types.MethodType):
         b_self = getattr(obj, "__self__", None)
-        if b_self is not None and not isinstance(b_self, (types.ModuleType, type)):
+        if b_self is not None and issubclass(type(b_self), type):
+            if not _is_trusted_immutable_type(b_self) and b_self not in _EXACT_SAFE_COPY_TYPES:
+                if _class_has_unisolated_state(b_self):
+                    return True
+            return _fn_has_mutable_closure_or_defaults(classmethod(obj.__func__), b_self)
+        if isinstance(b_self, types.ModuleType):
+            return True
+        if b_self is not None:
             if _has_any_unisolated_reachable_class_state(b_self, seen):
                 return True
-        owner_t = b_self if isinstance(b_self, type) else (type(b_self) if b_self is not None else None)
+        owner_t = type(b_self) if b_self is not None else None
         return _fn_has_mutable_closure_or_defaults(obj.__func__, owner_t)
     if isinstance(obj, functools.partial):
         return True
@@ -13208,7 +13683,10 @@ def _prepare_isolated_target(
     allow_unisolated_module: bool = False,
 ) -> tuple[Any, str]:
     """Return `(prepared_target, isolation_status)`. Refuses BEFORE mutating original `nn.Module` AND re-verifies full isolation AFTER custom `train()` and `_cast_module_preserve_complex` (kills R11 P0-02 & P1-08!)."""
-    if isinstance(obj, nn.Module):
+    if any(b is nn.Module for b in _safe_type_mro(type(obj))):
+        # Refuse custom metaclass __getattribute__ statically BEFORE any attribute/MRO/copy-protocol traversal!
+        if _has_custom_metaclass_getattribute(type(obj)):
+            return None, "UNISOLATED_REFUSED_MUTATION"
         # Pre-deepcopy checks: custom copy protocols, global hooks, overlapping external storages, and mutable class/closure state across ALL reachable modules!
         if _has_custom_copy_protocol(obj):
             return None, "UNISOLATED_REFUSED_MUTATION"

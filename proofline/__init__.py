@@ -80,6 +80,15 @@ from .hw_evidence import (
     reconcile_hardware_evidence,
 )
 from .bench import attach_bench_to_plan, benchmark_pair, format_bench_report, validate_bench_report
+from .autoloop import (
+    OnlineResidualCalibrator,
+    OptimizationSession,
+    calibrate_for_autoloop,
+    diagnose_optimization_gap,
+    format_autoloop_report,
+    prune_and_rank_candidates,
+)
+from .error_locator import format_error_localization_report, locate_operator_error
 from .latency_bounds import phase_report, print_phase_report, trace_stages
 from .layout_analyzer import (
     analyze_dag_layouts,
@@ -196,6 +205,14 @@ __all__ = [
     "validate_bench_report",
     "attach_bench_to_plan",
     "format_bench_report",
+    "OnlineResidualCalibrator",
+    "OptimizationSession",
+    "calibrate_for_autoloop",
+    "diagnose_optimization_gap",
+    "format_autoloop_report",
+    "prune_and_rank_candidates",
+    "locate_operator_error",
+    "format_error_localization_report",
     "solve_attention_schedule",
     "solve_moe_grouped_gemm_schedule",
     "solve_fused_reduction_schedule",
