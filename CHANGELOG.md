@@ -2,6 +2,25 @@
 
 All notable changes to Proofline are documented here.
 
+## v2.1.0
+
+### Added
+- **General-Purpose Auto-Optimization Loop (`proofline/autoloop.py`, `proofline autoloop`, `proofline_autoloop` MCP)**:
+  - `calibrate_for_autoloop`: Live single-GPU hardware calibration helper measuring sustained compute (`TFLOP/s`), memory bandwidth (`GB/s`), eager launch overhead (`tau_eager`), and CUDA Graph launch overhead (`tau_graph`) for closed-loop optimization.
+  - `OnlineResidualCalibrator`: Online regime-bucketed / scale / affine residual calibrator with leave-one-out (LOO) error tracking that adapts zero-GPU analytical latency estimates to live measured workloads.
+  - `prune_and_rank_candidates`: Zero-GPU feasibility pruning (SMEM/register/memory budget) and Pareto candidate ranking before spending GPU benchmark time.
+  - `diagnose_optimization_gap`: Decomposes measured-vs-floor latency gaps across hardware/compiler evidence and evaluates patience-based stopping criteria (`target_efficiency`, `min_headroom`).
+  - `OptimizationSession` & `format_autoloop_report`: Stateful multi-round hypothesis/verify/promote optimization controller (`init`, `prune`, `diagnose`, `eval`) integrating paired benchmarking, FP32 numerical parity gates, and 95% bootstrap confidence intervals.
+- **Operator Numerical Error Locator (`proofline/error_locator.py`, `proofline locate-error`, `proofline_locate_error` MCP, plus callable/state isolation hardening in `proofline/bench.py`)**:
+  - `locate_operator_error` & `format_error_localization_report`: Pinpoints which layer/operator and root cause drives numerical discrepancies between reference and candidate PyTorch modules or custom kernels.
+  - Exact output witness comparison covering finite/nonfinite divergences, extended-precision `Fraction` tolerance checks (`longdouble`/`clongdouble`/`uint64`), structured NumPy padding views, storage aliasing, and C-primitive subclass guards.
+  - Hook-based forward divergence tracing, causal FP32 layer substitution, counterfactual quantized-input controls (separating pure downstream precision amplification from genuine culprits), controlled root-cause probes (`TF32_MANTISSA_TRUNCATION`, `NONFINITE_NAN_OR_OVERFLOW`, `PRECISION_ACCUM_OR_DTYPE_LOSS`, `NONDETERMINISM_OR_RACE`, `SEMANTIC_OR_FORMULA_BUG`), and optional static PTX/ULP round-off cross-checks.
+- **End-to-End Verification**:
+  - Added comprehensive test coverage in `tests/test_v21_autoloop.py` (207/207 zero-GPU repository tests passing across Python 3.10–3.12) and live CUDA validation on NVIDIA A100-SXM4-80GB (`calibrate_for_autoloop`, `OptimizationSession` `1.55x` SDPA promotion, `OnlineResidualCalibrator` MAPE `96.88% -> 3.68%`, and `locate_operator_error` TF32/FP16 overflow/causal BF16 substitution).
+
+### Changed
+- Expanded CLI to 15 task-oriented subcommands (`+ autoloop`, `+ locate-error`) and MCP server to 14 tools (`+ proofline_autoloop`, `+ proofline_locate_error`).
+
 ## v2.0.0
 
 ### Added

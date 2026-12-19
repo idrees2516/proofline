@@ -117,7 +117,7 @@ def test_version_validation_backcompat_and_mlp_joint_backward() -> None:
     from proofline.mcp_server import handle_mcp_message
 
     pkg_ver = _read_pyproject_version()
-    assert pkg_ver == "2.0.0"
+    assert pkg_ver == "2.1.0"
     assert tuple(int(x) for x in pkg_ver.split(".")[:2]) >= (1, 9)
     assert proofline.__version__ == pkg_ver
     r_init = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
