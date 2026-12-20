@@ -18,6 +18,7 @@ Bridges logical tensor shapes/bytes to physical memory access behavior on GPU:
 
 from __future__ import annotations
 
+import functools
 import math
 import operator
 from collections import deque
@@ -643,7 +644,39 @@ def _simulate_smem_bank_conflict_way(
         horizontal warps in row mode, ALL diagonal warps in diag mode) so multi-warp swizzle collisions
         (like 64x4 stride=130 Swizzle<5,2,7>) are always caught!
       - Verifies every simulated vector start satisfies `(raw_addr % vec_bytes) == 0`!
+
+    Caching: pure deterministic function of the arguments -> memoized (schedule/bank-conflict
+    search repeats identical layouts). The returned bank list is always a fresh object.
     """
+    way, lane_banks = _simulate_smem_bank_conflict_way_cached(
+        rows=rows,
+        cols=cols,
+        elem_bytes=elem_bytes,
+        row_stride_elems=row_stride_elems,
+        access_mode=access_mode,
+        vec_bytes=vec_bytes,
+        banks=banks,
+        bank_width_bytes=bank_width_bytes,
+        warp_size=warp_size,
+        swizzle=swizzle,
+    )
+    return way, list(lane_banks)
+
+
+@functools.lru_cache(maxsize=4096)
+def _simulate_smem_bank_conflict_way_cached(
+    *,
+    rows: int,
+    cols: int,
+    elem_bytes: int,
+    row_stride_elems: int,
+    access_mode: str,
+    vec_bytes: int,
+    banks: int,
+    bank_width_bytes: int,
+    warp_size: int,
+    swizzle: tuple[int, int, int] | None = None,
+) -> tuple[int, list[int]]:
     bw = _require_pos_int(bank_width_bytes, "bank_width_bytes")
     nb = _require_pos_int(banks, "banks")
     eb = _require_pos_int(elem_bytes, "elem_bytes")

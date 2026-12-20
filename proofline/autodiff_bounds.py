@@ -2092,6 +2092,18 @@ def dag_from_torch_module(
     target_dtype = torch_meter._parse_dtype(dtype)
     b_elem = dtype_bytes(target_dtype)
 
+    # Whole-module integer traces are semantically invalid: every realistic module mixes
+    # GEMMs with float-only ops (LayerNorm/mean, softmax, silu, SDPA), which raise inside
+    # the dispatch tracer and historically produced empty zero-op DAG reports. Fail fast
+    # with an actionable message instead of a silently-wrong zero report.
+    if not (bool(target_dtype.is_floating_point) or bool(target_dtype.is_complex)):
+        raise ValueError(
+            f"dtype {dtype!r} cannot trace whole modules: reductions/softmax/norm ops require floating-point "
+            f"inputs and the trace would abort mid-module. Model quantized GEMM compute with --dtype fp8 "
+            f"(FP8/INT8 tensor-core rate, 1 B operands), --dtype w4a16/w8a16 (weight-only quant, FP16 trace), "
+            f"or the LLM flow (--llm ... --quant w4a16|fp8|int8) for exact per-layer quant accounting."
+        )
+
     m_trace = cast_module_for_meta(model, target_dtype, training=(not eval_mode))
 
     hbm_fast_bytes = max(float(g.sram_bytes), float(g.sm_sram_bytes))

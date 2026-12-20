@@ -380,7 +380,15 @@ def cast_module_for_meta(
             if tid in memo:
                 return
             meta_t = torch.empty(obj.shape, device="meta", dtype=_target_dt(obj))
-            memo[tid] = nn.Parameter(meta_t, requires_grad=obj.requires_grad) if isinstance(obj, nn.Parameter) else meta_t
+            # Non-float/complex dtypes (int8/uint8 traces) cannot carry requires_grad;
+            # keep Parameter identity (so param-vs-activation accounting still works)
+            # while forcing requires_grad=False for non-differentiable dtypes.
+            rg_ok = bool(meta_t.is_floating_point() or meta_t.is_complex())
+            memo[tid] = (
+                nn.Parameter(meta_t, requires_grad=bool(obj.requires_grad and rg_ok))
+                if isinstance(obj, nn.Parameter)
+                else meta_t
+            )
         elif isinstance(obj, (tuple, list)):
             for item in obj:
                 if torch.is_tensor(item):

@@ -24,6 +24,7 @@ hardware-grounded discrete schedule search across:
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Any, Sequence
 
@@ -104,6 +105,7 @@ def _pick_and_verify_smem_swizzle(bk: int, elem_bytes: int, cap: ArchCapability)
     }
 
 
+@functools.lru_cache(maxsize=4096)
 def _simulate_l2_swizzle_reuse(
     tiles_m: int,
     tiles_n: int,
@@ -119,6 +121,9 @@ def _simulate_l2_swizzle_reuse(
     Returns `(best_group_m, l2_reuse_fraction_of_naive_reads)` where `l2_reuse_fraction_of_naive_reads`
     is strictly `0.0` when `l2_bytes <= 0` or `tiles_m * tiles_n <= 1`, and satisfies:
       `Q_dram_ab = max(Q_comp_ab, Q_naive_ab * (1.0 - reuse_frac))`.
+
+    Memoized: pure deterministic function; the GEMM schedule search calls it for repeated
+    `(tiles_m, tiles_n, bm, bn, k, elem)` combinations across schedule kinds.
     """
     total_tiles = tiles_m * tiles_n
     if total_tiles <= 1:
@@ -177,6 +182,7 @@ def _simulate_l2_swizzle_reuse(
     return best_gm, best_reuse
 
 
+@functools.lru_cache(maxsize=4096)
 def _simulate_stream_k_partitions(base_ctas: int, k_iters: int, persistent_ctas: int) -> tuple[int, float, int]:
     """Compute exact Stream-K contiguous K-tile CTA boundaries in O(n_c) time.
 

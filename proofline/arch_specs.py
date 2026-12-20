@@ -25,6 +25,7 @@ hardware-derived formulas (`DERIVED`) from estimates (`ESTIMATED`) and unsupport
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -323,8 +324,15 @@ def _effective_smem_kb(device: GPU, physical_default_kb: float) -> float:
     return min(val, physical_default_kb)
 
 
+@functools.lru_cache(maxsize=256)
 def get_arch_capability(device: GPU) -> ArchCapability:
-    """Resolve explicit microarchitectural and ISA capability table for `device`."""
+    """Resolve explicit microarchitectural and ISA capability table for `device`.
+
+    Memoized: `GPU` is an immutable frozen dataclass (hashable), and `ArchCapability`
+    is frozen, so identical devices deterministically share one immutable capability
+    instance. Profiling shows schedule search calls this tens of thousands of times
+    with a constant device.
+    """
     arch = str(getattr(device, "arch", "generic")).lower().strip()
     vendor = str(getattr(device, "vendor", "unknown")).lower().strip()
     cluster_ok = int(getattr(device, "cluster_max_sms", 1) or 1) > 1
@@ -631,13 +639,34 @@ def compute_sm_occupancy(
         SM allocation (`round_up(user_smem + reserved_per_cta, gran)`) against SM capacity.
       - Independent resource caps + complete list of tied limiting resources.
       - Exact register-cliff inversion verified against all other active limits.
+
+    Caching: the result is memoized on `(regs, threads, smem, device)` (schedule search
+    repeats identical combinations tens of thousands of times). Validation still runs on
+    every call so error behavior is unchanged; the returned dict (and its nested lists)
+    are always fresh objects safe for caller-side mutation.
     """
     r_in = _require_pos_int(regs_per_thread, "regs_per_thread")
     t_in = _require_pos_int(threads_per_cta, "threads_per_cta")
     user_smem_b = _require_nonneg_finite(smem_bytes_per_cta, "smem_bytes_per_cta")
+    cached = _compute_sm_occupancy_cached(r_in, t_in, user_smem_b, device)
+    out = dict(cached)
+    out["limiting_resources"] = list(cached["limiting_resources"])
+    out["assumptions"] = list(cached["assumptions"])
+    return out
+
+
+@functools.lru_cache(maxsize=8192)
+def _compute_sm_occupancy_cached(
+    regs_per_thread: int,
+    threads_per_cta: int,
+    user_smem_b: float,
+    device: GPU,
+) -> dict[str, Any]:
+    # NOTE: validation of regs_per_thread/threads_per_cta/user_smem_b already happened
+    # in the public wrapper; inputs here are canonicalized (int, int, finite float >= 0).
 
     cap = get_arch_capability(device)
-    warps_per_cta = int(math.ceil(t_in / float(cap.warp_size)))
+    warps_per_cta = int(math.ceil(threads_per_cta / float(cap.warp_size)))
     smem_cta_limit_b = float(cap.max_smem_per_cta_kb) * 1024.0
     smem_sm_limit_kb = _effective_smem_kb(device, cap.physical_smem_per_sm_kb)
     smem_sm_limit_b = smem_sm_limit_kb * 1024.0
@@ -659,17 +688,17 @@ def compute_sm_occupancy(
     # Non-CUDA / unsupported occupancy backends: never fabricate CUDA occupancy numbers!
     if not cap.occupancy_model_supported:
         smem_infeasible = bool(user_smem_b > smem_cta_limit_b or allocated_smem_b > smem_sm_limit_b)
-        thread_infeasible = bool(t_in > cap.max_threads_per_cta)
+        thread_infeasible = bool(threads_per_cta > cap.max_threads_per_cta)
         infeasible = smem_infeasible or thread_infeasible
         reason = None
         if thread_infeasible:
-            reason = f"threads/CTA ({t_in}) > backend limit ({cap.max_threads_per_cta})"
+            reason = f"threads/CTA ({threads_per_cta}) > backend limit ({cap.max_threads_per_cta})"
         elif smem_infeasible:
             reason = f"CTA SRAM ({user_smem_b / 1024.0:.2f} KiB) > backend limit ({cap.max_smem_per_cta_kb:.1f} KiB)"
         return {
             "occupancy_model_supported": False,
             "occupancy_model": "unsupported_non_cuda_backend",
-            "quantized_regs_per_thread": r_in,
+            "quantized_regs_per_thread": regs_per_thread,
             "allocated_regs_per_warp": None,
             "warps_per_cta": warps_per_cta,
             "smem_bytes_per_cta": user_smem_int,
@@ -695,8 +724,8 @@ def compute_sm_occupancy(
         }
 
     # Compute every resource dimension independently first
-    thread_over = t_in > cap.max_threads_per_cta
-    reg_hw_over = r_in > cap.max_regs_per_thread_hw
+    thread_over = threads_per_cta > cap.max_threads_per_cta
+    reg_hw_over = regs_per_thread > cap.max_regs_per_thread_hw
     smem_cta_over = user_smem_b > smem_cta_limit_b
 
     max_ctas_by_warps = 0 if thread_over else (cap.max_warps_per_sm // max(1, warps_per_cta))
@@ -710,13 +739,13 @@ def compute_sm_occupancy(
         max_ctas_by_smem = int(smem_sm_limit_b // allocated_smem_b)
 
     if reg_hw_over:
-        q_regs = r_in
+        q_regs = regs_per_thread
         alloc_regs_w: int | None = None
         max_ctas_by_regs = 0
     else:
-        alloc_regs_w = allocated_regs_per_warp(r_in, cap)
+        alloc_regs_w = allocated_regs_per_warp(regs_per_thread, cap)
         q_regs = min(cap.max_regs_per_thread_hw, alloc_regs_w // max(1, cap.warp_size))
-        max_ctas_by_regs = _ctas_by_regs_for_logical(r_in, warps_per_cta, reg_file_words, cap)
+        max_ctas_by_regs = _ctas_by_regs_for_logical(regs_per_thread, warps_per_cta, reg_file_words, cap)
 
     # Assemble active finite resource caps (never falsely blaming SMEM when user_smem == 0!)
     active_caps: dict[str, int] = {
@@ -750,7 +779,7 @@ def compute_sm_occupancy(
     active_warps = resident_ctas * warps_per_cta
     occ_pct = min(100.0, 100.0 * float(active_warps) / float(max(1, cap.max_warps_per_sm)))
 
-    # Exact next_reg_cliff_down: highest logical r in [1, min(r_in - 1, max_regs_hw)] unlocking >= resident_ctas + 1
+    # Exact next_reg_cliff_down: highest logical r in [1, min(regs_per_thread - 1, max_regs_hw)] unlocking >= resident_ctas + 1
     # ONLY if ALL non-register limits allow resident_ctas + 1!
     next_reg_cliff: int | None = None
     non_reg_caps = [max_ctas_by_warps, max_ctas_by_hw]
@@ -759,7 +788,7 @@ def compute_sm_occupancy(
     other_cap = 0 if (thread_over or smem_cta_over) else min(non_reg_caps)
     target_ctas = resident_ctas + 1
     if other_cap >= target_ctas and max_ctas_by_regs == resident_ctas:
-        upper_r = min(r_in - 1, cap.max_regs_per_thread_hw)
+        upper_r = min(regs_per_thread - 1, cap.max_regs_per_thread_hw)
         for cand_r in range(upper_r, 0, -1):
             if _ctas_by_regs_for_logical(cand_r, warps_per_cta, reg_file_words, cap) >= target_ctas:
                 next_reg_cliff = cand_r
@@ -768,9 +797,9 @@ def compute_sm_occupancy(
     infeasible = resident_ctas <= 0
     infeasible_reason: str | None = None
     if thread_over:
-        infeasible_reason = f"threads/CTA ({t_in}) > {cap.arch} hardware limit ({cap.max_threads_per_cta})"
+        infeasible_reason = f"threads/CTA ({threads_per_cta}) > {cap.arch} hardware limit ({cap.max_threads_per_cta})"
     elif reg_hw_over:
-        infeasible_reason = f"regs/thread ({r_in}) > {cap.arch} hardware limit ({cap.max_regs_per_thread_hw})"
+        infeasible_reason = f"regs/thread ({regs_per_thread}) > {cap.arch} hardware limit ({cap.max_regs_per_thread_hw})"
     elif smem_cta_over:
         infeasible_reason = (
             f"CTA SMEM ({user_smem_int} B = {user_smem_b / 1024.0:.2f} KiB) > "
@@ -839,12 +868,26 @@ def compute_littles_law_hiding(
     for bandwidth saturation (`meets_estimated_inflight_requirement: bool | None`, where `None`
     indicates `available=False` / `UNAVAILABLE` tier bandwidth), NOT a guarantee of full latency
     hiding (`latency_hidden` is always `None` without stall/dependency evidence).
+
+    Caching: memoized on `(inflight_bytes, device, tier, active_sms)` — schedule search
+    repeats identical combinations thousands of times. Validation runs on every call;
+    the returned dict is a fresh shallow copy (all values are immutable scalars).
     """
     inflight_b = _require_nonneg_finite(in_flight_bytes_per_sm, "in_flight_bytes_per_sm")
     tier = str(memory_tier).strip().lower()
     if tier not in ("hbm", "dram", "l2"):
         raise ValueError(f"memory_tier must be one of ('hbm', 'dram', 'l2'), got {memory_tier!r}")
+    return dict(_compute_littles_law_hiding_cached(inflight_b, device, tier, active_sms))
 
+
+@functools.lru_cache(maxsize=8192)
+def _compute_littles_law_hiding_cached(
+    inflight_b: float,
+    device: GPU,
+    tier: str,
+    active_sms: int | None,
+) -> dict[str, Any]:
+    # NOTE: `inflight_b` and `tier` already validated by the public wrapper.
     sm_total = _require_pos_int(getattr(device, "sm_count", 0), "device.sm_count")
     n_sm = _require_pos_int(active_sms, "active_sms") if active_sms is not None else sm_total
     if n_sm > sm_total:

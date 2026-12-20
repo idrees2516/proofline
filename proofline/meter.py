@@ -41,12 +41,22 @@ from .custom_ops import (
 
 
 def _parse_dtype(dtype: Any) -> torch.dtype:
+    """Resolve a trace dtype from torch dtypes or CLI dtype keys.
+
+    Quantized CLI dtypes (fp8/int8/uint8/w4a16/w8a16) are mapped to the closest
+    traceable torch dtype; the analysis-side byte/rate routing still consults
+    `devices._dtype_key`/`dtype_bytes`/`peak_flops` (fp8|int8 -> 1 B + FP8/INT8
+    tensor-core rate, w4a16/w8a16 -> FP16 trace at the BF16-class rate with
+    weight-only byte accounting documented per `GPU.peak_flops`).
+    """
     if isinstance(dtype, torch.dtype):
         return dtype
     if dtype is None:
         return torch.float32
     s = str(dtype).lower().replace("torch.", "").strip()
-    mapping = {
+    fp8_e4m3 = getattr(torch, "float8_e4m3fn", None)
+    fp8_e5m2 = getattr(torch, "float8_e5m2", None)
+    mapping: dict[str, Any] = {
         "fp32": torch.float32,
         "float32": torch.float32,
         "float": torch.float32,
@@ -58,10 +68,31 @@ def _parse_dtype(dtype: Any) -> torch.dtype:
         "fp64": torch.float64,
         "float64": torch.float64,
         "double": torch.float64,
+        "int8": torch.int8,
+        "qint8": torch.int8,
+        "uint8": torch.uint8,
+        # Weight-only quant formats trace activations at FP16; the quantized
+        # weight-byte/rate semantics live in devices._dtype_key/peak_flops.
+        "w4a16": torch.float16,
+        "awq": torch.float16,
+        "gptq": torch.float16,
+        "nf4_w4a16": torch.float16,
+        "int4_w4a16": torch.float16,
+        "w8a16": torch.float16,
+        "int8_w8a16": torch.float16,
+        "fp8_w8a16": torch.float16,
     }
-    if s not in mapping:
-        raise ValueError(f"Unsupported dtype={dtype!r}")
-    return mapping[s]
+    for alias, fp8_dt in (("fp8", fp8_e4m3), ("float8", fp8_e4m3), ("fp8_e4m3", fp8_e4m3),
+                            ("fp8_e4m3fn", fp8_e4m3), ("float8_e4m3fn", fp8_e4m3), ("e4m3", fp8_e4m3),
+                            ("e5m2", fp8_e5m2), ("fp8_e5m2", fp8_e5m2), ("float8_e5m2", fp8_e5m2)):
+        if fp8_dt is not None:
+            mapping[alias] = fp8_dt
+    if s in mapping:
+        dt = mapping[s]
+        if dt is None:  # pragma: no cover - torch without float8 support
+            raise ValueError(f"dtype {dtype!r} requires torch>=2.1 float8 support")
+        return dt
+    raise ValueError(f"Unsupported dtype={dtype!r}")
 
 
 def _short_op_name(func_name: str) -> str:

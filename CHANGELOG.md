@@ -2,6 +2,28 @@
 
 All notable changes to Proofline are documented here.
 
+## Unreleased
+
+### Added
+- **Quantized module-level dtypes now work end-to-end in `check`/`optimize`/`diff`**: the CLI
+  has always advertised `--dtype fp8|int8|w8a16|w4a16`, but `analyze` rejected them
+  (`Unsupported dtype`) or, for `int8`, silently produced empty zero-op reports after the
+  trace aborted on float-only ops (LayerNorm `mean`, softmax, SDPA). Now:
+  - `fp8` traces at `torch.float8_e4m3fn` (1 B/elem, FP8 tensor-core rate),
+  - `w4a16`/`w8a16` trace activations at FP16 (weight-only-quant semantics per `GPU.peak_flops`),
+  - `uint8`/`qint8` aliases accepted, and non-float whole-module traces fail fast with an
+    actionable message (module-level W4A8 rate modeling: use `--dtype fp8`, whose sm89
+    `F_fp8 == F_int8` rate equals the INT8 tensor-core rate, or the LLM `--quant` flow)
+    instead of emitting a bogus zero report,
+  - integer/FP8 parameter re-priming (`custom_ops._prime_meta`) keeps `nn.Parameter`
+    identity with `requires_grad` forced off for non-differentiable dtypes.
+- **CPU-side profiling hot-path memoization**: `get_arch_capability`, `compute_sm_occupancy`,
+  `compute_littles_law_hiding`, `_simulate_smem_bank_conflict_way`, `_simulate_l2_swizzle_reuse`,
+  and `_simulate_stream_k_partitions` are now memoized on their immutable inputs (validation
+  and error behavior unchanged; returned containers are fresh objects). `proofline optimize`
+  on the quickstart transformer drops from ~2.7 s to ~1.0 s in-process (~2.7x) with identical
+  output; schedule search sees the same device/object repeated tens of thousands of times.
+
 ## v2.1.0
 
 ### Added
