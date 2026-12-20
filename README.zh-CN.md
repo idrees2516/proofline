@@ -4,7 +4,7 @@
 
 **零 GPU 的 PyTorch / HuggingFace 大模型 / GGUF / ONNX Roofline 性能分析与底层 GPU 优化规划工具——几秒内算清显存与 `$/1M tok` 多卡选型、综合分块/CuTe Swizzle/Split-K/Stream-K 调度方案、静态审计 PTX/`ptxas`，并在免费 CPU CI 上拦截延迟退化。**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![CI](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml)
 
@@ -282,4 +282,4 @@ Proofline 的所有下界与优化规划均建立在**显式理想化屋顶线�
 
 ## 参与贡献与开源协议
 
-欢迎提交 Issue、PR 或实机硬件标定档案（`proofline calibrate --measure --out profiles/<device>.json`），详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CHANGELOG.md](CHANGELOG.md)。本项目基于 [MIT License](LICENSE) 开源。
+欢迎提交 Issue、PR 或实机硬件标定档案（`proofline calibrate --measure --out profiles/<device>.json`），详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CHANGELOG.md](CHANGELOG.md)。本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`）发布。

@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md)
 
 **Zero-GPU Roofline profiler & low-level GPU optimization planner for PyTorch, HuggingFace LLMs/MoEs, GGUF, and ONNX — size GPUs, rank `$/1M tok`, synthesize tile/swizzle/Split-K/Stream-K plans, audit PTX/`ptxas`, and gate PR latency regressions on CPU CI.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![CI](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml)
 
@@ -284,4 +284,4 @@ Within that explicit model:
 
 ## Contributing & License
 
-Contributions, hardware calibration profiles (`proofline calibrate --measure --out profiles/<device>.json`), and issue reports are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md). Released under the [MIT License](LICENSE).
+Contributions, hardware calibration profiles (`proofline calibrate --measure --out profiles/<device>.json`), and issue reports are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md). Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).
